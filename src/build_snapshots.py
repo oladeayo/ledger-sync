@@ -217,11 +217,13 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "visibility": vis,
                 "category": cfg.get("category", "other"),
                 "chains": set(chains),
+                "exclude_counterparties": {a.lower() for a in cfg.get("exclude_counterparties", [])},
             }
         else:
             if vis == "private":
                 meta[pid]["visibility"] = "private"
             meta[pid]["chains"].update(chains)
+            meta[pid]["exclude_counterparties"].update(a.lower() for a in cfg.get("exclude_counterparties", []))
     return meta
 
 
@@ -229,12 +231,17 @@ def _analyze_product(
     con,
     files: list[str],
     allowed_chains: set[str] | None = None,
+    exclude_counterparties: set[str] | None = None,
 ) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
     chain_filter_sql = ""
     if allowed_chains:
         quoted = ", ".join(f"'{c.lower()}'" for c in sorted(allowed_chains))
         chain_filter_sql = f"AND lower(coalesce(r.chain, '')) IN ({quoted})"
+    excl_sql = ""
+    if exclude_counterparties:
+        quoted_ex = ", ".join(f"'{a.lower()}'" for a in sorted(exclude_counterparties))
+        excl_sql = f"AND lower(coalesce(r.from_owner, '')) NOT IN ({quoted_ex}) AND lower(coalesce(r.to_owner, '')) NOT IN ({quoted_ex})"
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _raw AS
@@ -268,7 +275,7 @@ def _analyze_product(
           ON fm.fiat = fd.fiat AND CAST(r.block_time AS DATE)::VARCHAR = fd.day
         LEFT JOIN _fx_fallback fb
           ON fm.fiat = fb.fiat
-        WHERE 1 = 1 {chain_filter_sql}
+        WHERE 1 = 1 {chain_filter_sql} {excl_sql}
         """
     )
     con.execute(
@@ -539,11 +546,12 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     (OUT / "private" / "products").mkdir(parents=True, exist_ok=True)
 
     for pid, files in sorted(by_project.items()):
-        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other", "chains": set()})
+        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other", "chains": set(), "exclude_counterparties": set()})
         data = _analyze_product(
             con,
             files,
             allowed_chains=pmeta.get("chains") or None,
+            exclude_counterparties=pmeta.get("exclude_counterparties") or None,
         )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)

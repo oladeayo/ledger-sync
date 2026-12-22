@@ -99,9 +99,14 @@ def collect_solana_spl(
     rows = []
 
     for wallet in wallets:
-        sigs = _fetch_new_signatures(
-            url, wallet, new_cursors.get(wallet), max_sigs=max_sigs_per_wallet
-        )
+        try:
+            sigs = _fetch_new_signatures(
+                url, wallet, new_cursors.get(wallet), max_sigs=max_sigs_per_wallet
+            )
+            time.sleep(0.15)
+        except Exception:
+            time.sleep(1.5)
+            continue
         if not sigs:
             continue
         # Advance cursor to newest signature (even if failed/dust)
@@ -113,7 +118,11 @@ def collect_solana_spl(
 
         for start in range(0, len(ok_sigs), BATCH_SIZE):
             chunk = ok_sigs[start : start + BATCH_SIZE]
-            txs = _batch_get_transactions(url, [s["signature"] for s in chunk])
+            try:
+                txs = _batch_get_transactions(url, [s["signature"] for s in chunk])
+            except Exception:
+                time.sleep(2.0)
+                continue
             time.sleep(BATCH_SLEEP_SEC)
             for sig_info, tx in zip(chunk, txs):
                 if not tx:
