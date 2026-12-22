@@ -19,6 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
 import requests
 from botocore.exceptions import ClientError
 
@@ -174,21 +175,32 @@ def _load_fx_table(s3, bucket: str) -> tuple[dict[str, dict[str, float]], dict[s
 
 
 def _register_fx_tables(con, fx_table: dict[str, dict[str, float]], fallbacks: dict[str, float]) -> None:
-    con.execute("CREATE OR REPLACE TEMP TABLE _fx_map (token VARCHAR, fiat VARCHAR)")
-    con.executemany("INSERT INTO _fx_map VALUES (?, ?)", list(FX_TOKEN_TO_FIAT.items()))
+    con.register(
+        "_fx_map",
+        pa.table({
+            "token": list(FX_TOKEN_TO_FIAT.keys()),
+            "fiat": list(FX_TOKEN_TO_FIAT.values()),
+        }),
+    )
 
-    con.execute("CREATE OR REPLACE TEMP TABLE _fx_daily (fiat VARCHAR, day VARCHAR, usd_per_unit DOUBLE)")
-    rows = [
-        (sym, day, rate)
-        for sym, days in fx_table.items()
-        for day, rate in days.items()
-    ]
-    if rows:
-        con.executemany("INSERT INTO _fx_daily VALUES (?, ?, ?)", rows)
+    fiats, days, rates = [], [], []
+    for sym, day_map in fx_table.items():
+        for day, rate in day_map.items():
+            fiats.append(sym)
+            days.append(day)
+            rates.append(float(rate))
+    con.register(
+        "_fx_daily",
+        pa.table({"fiat": pa.array(fiats, type=pa.string()), "day": pa.array(days, type=pa.string()), "usd_per_unit": pa.array(rates, type=pa.float64())}),
+    )
 
-    con.execute("CREATE OR REPLACE TEMP TABLE _fx_fallback (fiat VARCHAR, usd_per_unit DOUBLE)")
-    if fallbacks:
-        con.executemany("INSERT INTO _fx_fallback VALUES (?, ?)", list(fallbacks.items()))
+    con.register(
+        "_fx_fallback",
+        pa.table({
+            "fiat": pa.array(list(fallbacks.keys()), type=pa.string()),
+            "usd_per_unit": pa.array(list(fallbacks.values()), type=pa.float64()),
+        }),
+    )
 
 
 def _project_meta(projects_cfg: dict) -> dict[str, dict]:
