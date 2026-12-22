@@ -84,6 +84,7 @@ def collect_evm_erc20(
 
     seen = set()
     rows = []
+    hit_cap = False
 
     for wallet in wallets:
         w = wallet.lower()
@@ -147,7 +148,12 @@ def collect_evm_erc20(
                 page_key = res.get("pageKey")
                 if not page_key:
                     break
+            else:
+                if page_key:
+                    hit_cap = True
 
+    if hit_cap and rows:
+        return rows, max(int(r["slot"]) for r in rows)
     return rows, latest_block
 
 
@@ -168,6 +174,7 @@ def collect_evm_native_internal(
 
     seen = set()
     rows = []
+    hit_cap = False
 
     for wallet in wallets:
         w = wallet.lower()
@@ -224,5 +231,10 @@ def collect_evm_native_internal(
                 page_key = res.get("pageKey")
                 if not page_key:
                     break
+            else:
+                if page_key:
+                    hit_cap = True
 
+    if hit_cap and rows:
+        return rows, max(int(r["slot"]) for r in rows)
     return rows, latest_block
