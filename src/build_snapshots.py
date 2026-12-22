@@ -459,6 +459,98 @@ def _analyze_product(
         r["gross_flow_usd"] = _money(r["gross_flow_usd"])
         r["share_pct"] = _pct(r["volume_usd"], total_vol)
 
+    wallets = _query(
+        con,
+        f"""
+        SELECT
+            monitored_wallet AS wallet,
+            count(*)::BIGINT AS transfers,
+            count(*) FILTER (WHERE direction = 'in')::BIGINT AS transfers_in,
+            count(*) FILTER (WHERE direction = 'out')::BIGINT AS transfers_out,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f}), 0) AS retail_volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd,
+            list_sort(list_distinct(list(chain))) AS chains,
+            count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT AS counterparties,
+            min(block_time) AS first_block_time,
+            max(block_time) AS last_block_time
+        FROM _ext
+        WHERE monitored_wallet IS NOT NULL
+        GROUP BY monitored_wallet
+        ORDER BY gross_flow_usd DESC
+        LIMIT 100
+        """,
+    )
+    wallet_txs_rows = _query(
+        con,
+        """
+        WITH ranked AS (
+            SELECT
+                monitored_wallet AS wallet,
+                tx_id,
+                block_time,
+                chain,
+                direction,
+                from_owner,
+                to_owner,
+                token,
+                amount,
+                amount_usd,
+                ROW_NUMBER() OVER (PARTITION BY lower(monitored_wallet) ORDER BY block_time DESC) AS rn
+            FROM _ext
+            WHERE monitored_wallet IS NOT NULL
+        )
+        SELECT wallet, tx_id, block_time, chain, direction, from_owner, to_owner, token, amount, amount_usd
+        FROM ranked
+        WHERE rn <= 10
+        ORDER BY block_time DESC
+        """,
+    )
+    txs_by_wallet: dict[str, list[dict]] = defaultdict(list)
+    for tx in wallet_txs_rows:
+        wkey = (tx.pop("wallet") or "").lower()
+        tx["amount"] = round(float(tx["amount"] or 0.0), 6)
+        tx["amount_usd"] = _money(tx["amount_usd"])
+        txs_by_wallet[wkey].append(tx)
+
+    for idx, w in enumerate(wallets):
+        in_u = _money(w["inflow_usd"])
+        out_u = _money(w["outflow_usd"])
+        w["volume_usd"] = _money(w["volume_usd"])
+        w["retail_volume_usd"] = _money(w["retail_volume_usd"])
+        w["inflow_usd"] = in_u
+        w["outflow_usd"] = out_u
+        w["net_flow_usd"] = _money(in_u - out_u)
+        w["gross_flow_usd"] = _money(w["gross_flow_usd"])
+        w["share_pct"] = _pct(w["volume_usd"], total_vol)
+        if idx < 25:
+            w["recent_txs"] = txs_by_wallet.get((w["wallet"] or "").lower(), [])
+
+    recent_txs = _query(
+        con,
+        """
+        SELECT
+            tx_id,
+            block_time,
+            chain,
+            monitored_wallet,
+            direction,
+            from_owner,
+            to_owner,
+            token,
+            amount,
+            amount_usd
+        FROM _ext
+        ORDER BY block_time DESC
+        LIMIT 50
+        """,
+    )
+    for tx in recent_txs:
+        tx["amount"] = round(float(tx["amount"] or 0.0), 6)
+        tx["amount_usd"] = _money(tx["amount_usd"])
+
     inflow = _money(total["inflow_usd"])
     outflow = _money(total["outflow_usd"])
 
@@ -500,6 +592,8 @@ def _analyze_product(
         },
         "chains": by_chain,
         "tokens": by_token,
+        "wallets": wallets,
+        "recent_txs": recent_txs,
         "monthly": monthly,
         "daily": daily,
     }
