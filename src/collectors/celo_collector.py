@@ -7,11 +7,9 @@ import requests
 
 CELO_RPCS = [
     "https://forno.celo.org",
-    "https://celo.drpc.org",
-    "https://1rpc.io/celo",
 ]
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-CHUNK_SIZE = 10_000
+CHUNK_SIZE = 2_000
 MIN_USD_DUST = 0.01
 
 
@@ -56,7 +54,7 @@ def collect_celo_erc20(
     token_names: list[str],
     token_cfg: dict,
     from_block: int = 0,
-    lookback_blocks: int = 100_000,
+    lookback_blocks: int = 20_000,
 ) -> tuple[list[dict], int]:
     latest = int(_rpc("eth_blockNumber", []), 16)
     start = from_block if from_block > 0 else max(0, latest - lookback_blocks)
