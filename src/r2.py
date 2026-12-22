@@ -128,7 +128,8 @@ def upload_transfers_parquet(
     now = datetime.now(timezone.utc)
     tag = run_tag or now.strftime("%Y%m%dT%H%M%SZ")
     day_prefix = now.strftime("year=%Y/month=%m/day=%d")
-    key = f"curated/{project_id}/transfers/chain={chain}/{day_prefix}/part-{tag}.parquet"
+    family = "solana" if chain == "solana" else ("tron" if chain == "tron" else "evm")
+    key = f"curated/{family}/{project_id}/transfers/chain={chain}/{day_prefix}/part-{tag}.parquet"
 
     table = pa.Table.from_pylist(rows, schema=TRANSFER_SCHEMA)
     buf = io.BytesIO()

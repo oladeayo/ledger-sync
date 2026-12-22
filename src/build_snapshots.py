@@ -384,7 +384,11 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     by_project: dict[str, list[str]] = defaultdict(list)
     for p in parquet_files:
         rel = p.relative_to(CACHE).parts
-        if len(rel) >= 3 and rel[0] == "curated" and "transfers" in rel:
+        if "transfers" not in rel:
+            continue
+        if len(rel) >= 4 and rel[0] == "curated" and rel[1] in ("evm", "solana", "tron"):
+            by_project[rel[2]].append(p.as_posix())
+        elif len(rel) >= 3 and rel[0] == "curated":
             by_project[rel[1]].append(p.as_posix())
 
     con = duckdb.connect()
