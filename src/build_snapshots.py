@@ -237,7 +237,7 @@ def _analyze_product(
         chain_filter_sql = f"AND lower(coalesce(r.chain, '')) IN ({quoted})"
     con.execute(
         f"""
-        CREATE OR REPLACE TEMP VIEW _raw AS
+        CREATE OR REPLACE TEMP TABLE _raw AS
         SELECT
             r.* EXCLUDE (amount_usd),
             CASE
@@ -273,7 +273,7 @@ def _analyze_product(
     )
     con.execute(
         """
-        CREATE OR REPLACE TEMP VIEW _wallets AS
+        CREATE OR REPLACE TEMP TABLE _wallets AS
         SELECT DISTINCT lower(monitored_wallet) AS addr
         FROM _raw
         WHERE monitored_wallet IS NOT NULL
@@ -281,7 +281,7 @@ def _analyze_product(
     )
     con.execute(
         """
-        CREATE OR REPLACE TEMP VIEW _ext AS
+        CREATE OR REPLACE TEMP TABLE _ext AS
         SELECT *
         FROM _raw
         WHERE NOT (
