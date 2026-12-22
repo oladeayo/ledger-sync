@@ -201,7 +201,15 @@ def cmd_collect(
         )
 
         t0 = time.time()
-        result = collector(ctx)
+        try:
+            result = collector(ctx)
+        except Exception as exc:
+            log.error(
+                "chain=%s failed (%s)",
+                chain or kind,
+                type(exc).__name__,
+            )
+            continue
         elapsed = time.time() - t0
         total_rows += len(result.rows)
 

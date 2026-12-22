@@ -5,24 +5,40 @@ from datetime import datetime, timezone
 
 import requests
 
-CELO_RPC = "https://forno.celo.org"
+CELO_RPCS = [
+    "https://forno.celo.org",
+    "https://celo.drpc.org",
+    "https://1rpc.io/celo",
+]
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-CHUNK_SIZE = 50_000
+CHUNK_SIZE = 10_000
 MIN_USD_DUST = 0.01
 
 
-def _rpc(method: str, params: list, retries: int = 4):
+def _rpc(method: str, params: list, retries: int = 3):
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    for attempt in range(retries):
-        resp = requests.post(CELO_RPC, json=payload, timeout=30)
-        if resp.status_code == 429 and attempt < retries - 1:
-            time.sleep(1.5 * (attempt + 1))
-            continue
-        resp.raise_for_status()
-        data = resp.json()
-        if "error" in data:
-            raise RuntimeError(f"Celo RPC error {method}: {data['error']}")
-        return data.get("result")
+    last_err = None
+    for url in CELO_RPCS:
+        for attempt in range(retries):
+            try:
+                resp = requests.post(url, json=payload, timeout=25)
+                if resp.status_code in (429, 502, 503, 504) and attempt < retries - 1:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if resp.status_code == 400:
+                    last_err = RuntimeError(f"Celo HTTP 400 on {method}")
+                    break
+                resp.raise_for_status()
+                data = resp.json()
+                if "error" in data:
+                    last_err = RuntimeError(f"Celo RPC error {method}: {data['error']}")
+                    break
+                return data.get("result")
+            except Exception as exc:
+                last_err = exc
+                time.sleep(1.0)
+    if last_err:
+        raise last_err
     return None
 
 
@@ -40,7 +56,7 @@ def collect_celo_erc20(
     token_names: list[str],
     token_cfg: dict,
     from_block: int = 0,
-    lookback_blocks: int = 500_000,
+    lookback_blocks: int = 100_000,
 ) -> tuple[list[dict], int]:
     latest = int(_rpc("eth_blockNumber", []), 16)
     start = from_block if from_block > 0 else max(0, latest - lookback_blocks)
