@@ -218,12 +218,15 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "category": cfg.get("category", "other"),
                 "chains": set(chains),
                 "exclude_counterparties": {a.lower() for a in cfg.get("exclude_counterparties", [])},
+                "retail_cap_usd": float(cfg.get("retail_cap_usd", 5000.0)),
             }
         else:
             if vis == "private":
                 meta[pid]["visibility"] = "private"
             meta[pid]["chains"].update(chains)
             meta[pid]["exclude_counterparties"].update(a.lower() for a in cfg.get("exclude_counterparties", []))
+            if "retail_cap_usd" in cfg:
+                meta[pid]["retail_cap_usd"] = float(cfg["retail_cap_usd"])
     return meta
 
 
@@ -232,6 +235,7 @@ def _analyze_product(
     files: list[str],
     allowed_chains: set[str] | None = None,
     exclude_counterparties: set[str] | None = None,
+    retail_cap_usd: float = 5000.0,
 ) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
     chain_filter_sql = ""
@@ -316,12 +320,14 @@ def _analyze_product(
 
     total = _query(
         con,
-        """
+        f"""
         SELECT
             count(*)::BIGINT AS transfers,
             count(*) FILTER (WHERE direction = 'in')::BIGINT AS transfers_in,
             count(*) FILTER (WHERE direction = 'out')::BIGINT AS transfers_out,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f}), 0) AS retail_volume_usd,
+            count(*) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f})::BIGINT AS retail_transfers,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
             coalesce(sum(amount_usd), 0) AS gross_flow_usd,
             coalesce(avg(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd > 0), 0) AS avg_tx_usd,
@@ -341,11 +347,12 @@ def _analyze_product(
 
     daily = _query(
         con,
-        """
+        f"""
         SELECT
             CAST(block_time AS DATE) AS date,
             count(*)::BIGINT AS transfers,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f}), 0) AS retail_volume_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
             coalesce(sum(amount_usd), 0) AS gross_flow_usd,
@@ -357,16 +364,17 @@ def _analyze_product(
         """,
     )
     for r in daily:
-        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+        for k in ("volume_usd", "retail_volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
             r[k] = _money(r[k])
 
     monthly = _query(
         con,
-        """
+        f"""
         SELECT
             strftime(DATE_TRUNC('month', block_time), '%Y-%m') AS month,
             count(*)::BIGINT AS transfers,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f}), 0) AS retail_volume_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
             coalesce(sum(amount_usd), 0) AS gross_flow_usd,
@@ -378,7 +386,7 @@ def _analyze_product(
     )
     prev_m = 0.0
     for r in monthly:
-        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+        for k in ("volume_usd", "retail_volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
             r[k] = _money(r[k])
         r["mom_growth_pct"] = _growth_pct(r["volume_usd"], prev_m)
         prev_m = r["volume_usd"]
@@ -403,11 +411,12 @@ def _analyze_product(
 
     by_chain = _query(
         con,
-        """
+        f"""
         SELECT
             chain,
             count(*)::BIGINT AS transfers,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd <= {retail_cap_usd:.2f}), 0) AS retail_volume_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
             coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
             coalesce(sum(amount_usd), 0) AS gross_flow_usd
@@ -417,7 +426,7 @@ def _analyze_product(
         """,
     )
     for r in by_chain:
-        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+        for k in ("volume_usd", "retail_volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
             r[k] = _money(r[k])
         r["share_pct"] = _pct(r["volume_usd"], total_vol)
 
@@ -448,6 +457,9 @@ def _analyze_product(
             "transfers_in": total["transfers_in"],
             "transfers_out": total["transfers_out"],
             "volume_usd": inflow,
+            "retail_volume_usd": _money(total["retail_volume_usd"]),
+            "retail_transfers": total["retail_transfers"],
+            "retail_cap_usd": _money(retail_cap_usd),
             "inflow_usd": inflow,
             "outflow_usd": outflow,
             "net_flow_usd": _money(inflow - outflow),
@@ -546,12 +558,13 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     (OUT / "private" / "products").mkdir(parents=True, exist_ok=True)
 
     for pid, files in sorted(by_project.items()):
-        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other", "chains": set(), "exclude_counterparties": set()})
+        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other", "chains": set(), "exclude_counterparties": set(), "retail_cap_usd": 5000.0})
         data = _analyze_product(
             con,
             files,
             allowed_chains=pmeta.get("chains") or None,
             exclude_counterparties=pmeta.get("exclude_counterparties") or None,
+            retail_cap_usd=pmeta.get("retail_cap_usd", 5000.0),
         )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
@@ -582,6 +595,7 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
                     "name": payload["name"],
                     "category": pmeta["category"],
                     "volume_usd": data["totals"]["volume_usd"],
+                    "retail_volume_usd": data["totals"]["retail_volume_usd"],
                     "volume_7d_usd": data["totals"]["volume_7d_usd"],
                     "volume_30d_usd": data["totals"]["volume_30d_usd"],
                     "volume_30d_growth_pct": data["totals"]["volume_30d_growth_pct"],
@@ -608,6 +622,7 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
         "updated_at": now_iso,
         "products_count": len(public_summaries),
         "total_volume_usd": _money(sum(p["volume_usd"] for p in public_summaries)),
+        "total_retail_volume_usd": _money(sum(p["retail_volume_usd"] for p in public_summaries)),
         "total_volume_7d_usd": _money(sum(p["volume_7d_usd"] for p in public_summaries)),
         "total_volume_30d_usd": _money(sum(p["volume_30d_usd"] for p in public_summaries)),
         "products": public_summaries,
