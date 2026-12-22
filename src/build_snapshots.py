@@ -19,6 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import duckdb
+import requests
 from botocore.exceptions import ClientError
 
 from .r2 import get_bucket, load_env, make_s3, sync_config_from_r2
@@ -27,6 +28,7 @@ log = logging.getLogger("ledger-sync.snapshots")
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / ".cache" / "curated"
+FX_CACHE = ROOT / ".cache" / "fx_prices.json"
 OUT = ROOT / "out"
 CURATED_PREFIX = "curated/"
 
@@ -115,42 +117,105 @@ def sync_curated_cache(s3, bucket: str) -> list[Path]:
     return sorted(CACHE.rglob("*.parquet"))
 
 
+def _load_ngn_fx(s3, bucket: str) -> tuple[dict[str, float], float]:
+    """Load daily USD-per-NGN table from R2 state/fx_prices.json + live fallback."""
+    ngn: dict[str, float] = {}
+    if s3:
+        try:
+            obj = s3.get_object(Bucket=bucket, Key="state/fx_prices.json")
+            raw = obj["Body"].read()
+            FX_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            FX_CACHE.write_bytes(raw)
+            ngn = {k: float(v) for k, v in (json.loads(raw.decode("utf-8")).get("NGN") or {}).items()}
+        except Exception as exc:
+            log.warning("Could not load state/fx_prices.json from R2: %s", type(exc).__name__)
+    if not ngn and FX_CACHE.exists():
+        try:
+            ngn = {k: float(v) for k, v in (json.loads(FX_CACHE.read_text(encoding="utf-8")).get("NGN") or {}).items()}
+        except Exception:
+            pass
+
+    fallback = ngn[max(ngn)] if ngn else (1.0 / 1550.0)
+    try:
+        resp = requests.get("https://open.er-api.com/v6/latest/USD", timeout=10)
+        if resp.status_code == 200:
+            ngn_per_usd = float((resp.json().get("rates") or {}).get("NGN") or 0.0)
+            if ngn_per_usd > 0:
+                fallback = 1.0 / ngn_per_usd
+    except Exception:
+        pass
+    return ngn, fallback
+
+
+def _register_ngn_fx(con, ngn_map: dict[str, float]) -> None:
+    con.execute("CREATE OR REPLACE TEMP TABLE _fx_ngn (day VARCHAR, usd_per_ngn DOUBLE)")
+    if ngn_map:
+        con.executemany("INSERT INTO _fx_ngn VALUES (?, ?)", list(ngn_map.items()))
+
+
 def _project_meta(projects_cfg: dict) -> dict[str, dict]:
     meta: dict[str, dict] = {}
     for cfg in projects_cfg.values():
         pid = cfg["project_id"]
         vis = cfg.get("visibility", "public")
+        chains = {"solana"} if cfg.get("kind") == "solana" else (
+            {"tron"} if cfg.get("kind") == "tron" else set(cfg.get("networks", []))
+        )
         if pid not in meta:
             meta[pid] = {
                 "name": cfg.get("name", pid.title()),
                 "visibility": vis,
                 "category": cfg.get("category", "other"),
+                "chains": set(chains),
             }
-        elif vis == "private":
-            # Any private entry marks the whole project private.
-            meta[pid]["visibility"] = "private"
+        else:
+            if vis == "private":
+                meta[pid]["visibility"] = "private"
+            meta[pid]["chains"].update(chains)
     return meta
 
 
-def _analyze_product(con, files: list[str]) -> dict | None:
+def _analyze_product(
+    con,
+    files: list[str],
+    allowed_chains: set[str] | None = None,
+    ngn_fallback: float = 1.0 / 1550.0,
+) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
+    chain_filter_sql = ""
+    if allowed_chains:
+        quoted = ", ".join(f"'{c.lower()}'" for c in sorted(allowed_chains))
+        chain_filter_sql = f"AND lower(coalesce(r.chain, '')) IN ({quoted})"
     con.execute(
-        """
+        f"""
         CREATE OR REPLACE TEMP VIEW _raw AS
-        SELECT DISTINCT ON (
-            lower(coalesce(chain, '')),
-            coalesce(tx_id, ''),
-            lower(coalesce(monitored_wallet, '')),
-            lower(coalesce(direction, '')),
-            lower(coalesce(from_owner, '')),
-            lower(coalesce(to_owner, '')),
-            upper(coalesce(token, '')),
-            round(coalesce(amount, 0), 6)
-        ) *
-        FROM _raw_all
-        WHERE coalesce(amount, 0) > 0.01
-          AND coalesce(success, true) = true
-        ORDER BY ingested_at DESC
+        SELECT
+            r.* EXCLUDE (amount_usd),
+            CASE
+                WHEN upper(coalesce(r.token, '')) = 'CNGN'
+                     AND coalesce(r.amount_usd, 0) = 0
+                THEN r.amount * coalesce(fx.usd_per_ngn, {ngn_fallback:.12f})
+                ELSE coalesce(r.amount_usd, 0)
+            END AS amount_usd
+        FROM (
+            SELECT DISTINCT ON (
+                lower(coalesce(chain, '')),
+                coalesce(tx_id, ''),
+                lower(coalesce(monitored_wallet, '')),
+                lower(coalesce(direction, '')),
+                lower(coalesce(from_owner, '')),
+                lower(coalesce(to_owner, '')),
+                upper(coalesce(token, '')),
+                round(coalesce(amount, 0), 6)
+            ) *
+            FROM _raw_all
+            WHERE coalesce(amount, 0) > 0.01
+              AND coalesce(success, true) = true
+            ORDER BY ingested_at DESC
+        ) r
+        LEFT JOIN _fx_ngn fx
+          ON CAST(r.block_time AS DATE)::VARCHAR = fx.day
+        WHERE 1 = 1 {chain_filter_sql}
         """
     )
     con.execute(
@@ -410,6 +475,9 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             by_project[rel[1]].append(p.as_posix())
 
     con = duckdb.connect()
+    ngn_map, ngn_fallback = _load_ngn_fx(s3, bucket)
+    _register_ngn_fx(con, ngn_map)
+    log.info("Loaded %d daily NGN FX rates (fallback 1 USD = %.2f NGN)", len(ngn_map), 1.0 / ngn_fallback)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     public_summaries = []
     private_count = 0
@@ -418,11 +486,16 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     (OUT / "private" / "products").mkdir(parents=True, exist_ok=True)
 
     for pid, files in sorted(by_project.items()):
-        data = _analyze_product(con, files)
+        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other", "chains": set()})
+        data = _analyze_product(
+            con,
+            files,
+            allowed_chains=pmeta.get("chains") or None,
+            ngn_fallback=ngn_fallback,
+        )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
             continue
-        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other"})
         visibility = pmeta["visibility"]
         is_pub = visibility == "public"
 
