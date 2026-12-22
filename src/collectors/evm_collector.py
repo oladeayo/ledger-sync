@@ -16,6 +16,7 @@ ALCHEMY_HOSTS = {
 }
 
 MIN_USD_DUST = 0.01
+DEFAULT_MAX_PAGES = 50
 
 
 def _alchemy_url(chain: str, api_key: str) -> str:
@@ -65,6 +66,7 @@ def collect_evm_erc20(
     token_cfg: dict,
     api_key: str,
     from_block: int = 0,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> tuple[list[dict], int]:
     """Fetch ERC-20 transfers strictly filtered to verified token contracts."""
     if chain not in ALCHEMY_HOSTS:
@@ -87,7 +89,9 @@ def collect_evm_erc20(
         w = wallet.lower()
         for direction, addr_key in (("in", "toAddress"), ("out", "fromAddress")):
             page_key = None
-            while True:
+            pages = 0
+            while pages < max_pages:
+                pages += 1
                 params = {
                     "fromBlock": start_hex,
                     "toBlock": end_hex,
@@ -147,6 +151,7 @@ def collect_evm_native_internal(
     wallets: list[str],
     api_key: str,
     from_block: int = 0,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> tuple[list[dict], int]:
     """Fetch native external + internal transfers (e.g. ETH forwarder collectors)."""
     url = _alchemy_url(chain, api_key)
@@ -162,7 +167,9 @@ def collect_evm_native_internal(
         w = wallet.lower()
         for direction, addr_key in (("in", "toAddress"), ("out", "fromAddress")):
             page_key = None
-            while True:
+            pages = 0
+            while pages < max_pages:
+                pages += 1
                 params = {
                     "fromBlock": start_hex,
                     "toBlock": end_hex,
