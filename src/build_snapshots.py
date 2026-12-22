@@ -133,6 +133,7 @@ FX_TOKEN_TO_FIAT = {
     "NTZS": "TZS",
     "EXOF": "XOF",
     "XOFM": "XOF",
+    "ETH": "ETH",
 }
 
 
@@ -166,9 +167,19 @@ def _load_fx_table(s3, bucket: str) -> tuple[dict[str, dict[str, float]], dict[s
         if resp.status_code == 200:
             rates = resp.json().get("rates") or {}
             for sym in set(FX_TOKEN_TO_FIAT.values()):
+                if sym == "ETH":
+                    continue
                 units_per_usd = float(rates.get(sym) or 0.0)
                 if units_per_usd > 0:
                     fallbacks[sym] = 1.0 / units_per_usd
+    except Exception:
+        pass
+    try:
+        resp = requests.get("https://api.coinbase.com/v2/prices/ETH-USD/spot", timeout=10)
+        if resp.status_code == 200:
+            eth_spot = float((resp.json().get("data") or {}).get("amount") or 0.0)
+            if eth_spot > 0:
+                fallbacks["ETH"] = eth_spot
     except Exception:
         pass
     return table, fallbacks
