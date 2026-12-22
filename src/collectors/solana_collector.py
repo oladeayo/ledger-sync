@@ -162,19 +162,25 @@ def collect_solana_spl(
                             break
                     rows.append(
                         {
-                            "project": project_id,
+                            "project_id": project_id,
+                            "project": project_id.title(),
                             "chain": "solana",
+                            "dataset": "transfers",
+                            "source": "solana_wallet_monitor",
+                            "ingested_at": ingested_at,
+                            "block_time": btime,
+                            "slot": slot,
+                            "tx_id": tx_hash,
                             "monitored_wallet": wallet,
                             "direction": direction,
                             "from_owner": cp if direction == "in" else wallet,
                             "to_owner": wallet if direction == "in" else cp,
                             "token": mint_map[mint],
+                            "token_address": mint,
                             "amount": amount,
                             "amount_usd": amount,
-                            "tx_hash": tx_hash,
-                            "block_number": slot,
-                            "block_time": btime,
-                            "ingested_at": ingested_at,
+                            "success": True,
+                            "fee_lamports": meta.get("fee"),
                         }
                     )
 

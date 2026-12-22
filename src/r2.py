@@ -14,19 +14,25 @@ from botocore.exceptions import ClientError
 
 TRANSFER_SCHEMA = pa.schema(
     [
+        ("project_id", pa.string()),
         ("project", pa.string()),
         ("chain", pa.string()),
+        ("dataset", pa.string()),
+        ("source", pa.string()),
+        ("ingested_at", pa.timestamp("us", tz="UTC")),
+        ("block_time", pa.timestamp("us", tz="UTC")),
+        ("slot", pa.int64()),
+        ("tx_id", pa.string()),
         ("monitored_wallet", pa.string()),
         ("direction", pa.string()),
         ("from_owner", pa.string()),
         ("to_owner", pa.string()),
         ("token", pa.string()),
+        ("token_address", pa.string()),
         ("amount", pa.float64()),
         ("amount_usd", pa.float64()),
-        ("tx_hash", pa.string()),
-        ("block_number", pa.int64()),
-        ("block_time", pa.timestamp("us", tz="UTC")),
-        ("ingested_at", pa.timestamp("us", tz="UTC")),
+        ("success", pa.bool_()),
+        ("fee_lamports", pa.int64()),
     ]
 )
 

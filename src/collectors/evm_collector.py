@@ -123,19 +123,25 @@ def collect_evm_erc20(
                     amount_usd = amount if meta["stablecoin"] else 0.0
                     rows.append(
                         {
-                            "project": project_id,
+                            "project_id": project_id,
+                            "project": project_id.title(),
                             "chain": chain,
+                            "dataset": "transfers",
+                            "source": "alchemy_wallet_monitor",
+                            "ingested_at": ingested_at,
+                            "block_time": _parse_ts((tx.get("metadata") or {}).get("blockTimestamp")),
+                            "slot": block_num,
+                            "tx_id": tx_hash,
                             "monitored_wallet": w,
                             "direction": direction,
                             "from_owner": (tx.get("from") or "").lower(),
                             "to_owner": (tx.get("to") or "").lower(),
                             "token": meta["symbol"],
+                            "token_address": raw_contract,
                             "amount": amount,
                             "amount_usd": amount_usd,
-                            "tx_hash": tx_hash,
-                            "block_number": block_num,
-                            "block_time": _parse_ts((tx.get("metadata") or {}).get("blockTimestamp")),
-                            "ingested_at": ingested_at,
+                            "success": True,
+                            "fee_lamports": None,
                         }
                     )
                 page_key = res.get("pageKey")
@@ -194,19 +200,25 @@ def collect_evm_native_internal(
                     block_num = int(tx.get("blockNum", "0x0"), 16)
                     rows.append(
                         {
-                            "project": project_id,
+                            "project_id": project_id,
+                            "project": project_id.title(),
                             "chain": chain,
+                            "dataset": "transfers",
+                            "source": "alchemy_native_internal",
+                            "ingested_at": ingested_at,
+                            "block_time": _parse_ts((tx.get("metadata") or {}).get("blockTimestamp")),
+                            "slot": block_num,
+                            "tx_id": tx_hash,
                             "monitored_wallet": w,
                             "direction": direction,
                             "from_owner": (tx.get("from") or "").lower(),
                             "to_owner": (tx.get("to") or "").lower(),
                             "token": "ETH",
+                            "token_address": "native",
                             "amount": amount,
                             "amount_usd": 0.0,
-                            "tx_hash": tx_hash,
-                            "block_number": block_num,
-                            "block_time": _parse_ts((tx.get("metadata") or {}).get("blockTimestamp")),
-                            "ingested_at": ingested_at,
+                            "success": True,
+                            "fee_lamports": None,
                         }
                     )
                 page_key = res.get("pageKey")

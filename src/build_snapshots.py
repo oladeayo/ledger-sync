@@ -133,7 +133,26 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
 
 
 def _analyze_product(con, files: list[str]) -> dict | None:
-    con.read_parquet(files).create_view("_raw", replace=True)
+    con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP VIEW _raw AS
+        SELECT DISTINCT ON (
+            lower(coalesce(chain, '')),
+            coalesce(tx_id, ''),
+            lower(coalesce(monitored_wallet, '')),
+            lower(coalesce(direction, '')),
+            lower(coalesce(from_owner, '')),
+            lower(coalesce(to_owner, '')),
+            upper(coalesce(token, '')),
+            round(coalesce(amount, 0), 6)
+        ) *
+        FROM _raw_all
+        WHERE coalesce(amount, 0) > 0.01
+          AND coalesce(success, true) = true
+        ORDER BY ingested_at DESC
+        """
+    )
     con.execute(
         """
         CREATE OR REPLACE TEMP VIEW _wallets AS
@@ -147,8 +166,7 @@ def _analyze_product(con, files: list[str]) -> dict | None:
         CREATE OR REPLACE TEMP VIEW _ext AS
         SELECT *
         FROM _raw
-        WHERE amount > 0
-          AND NOT (
+        WHERE NOT (
               lower(from_owner) IN (SELECT addr FROM _wallets)
               AND lower(to_owner) IN (SELECT addr FROM _wallets)
           )

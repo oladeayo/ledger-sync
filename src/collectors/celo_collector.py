@@ -111,19 +111,25 @@ def collect_celo_erc20(
                     bnum = int(log["blockNumber"], 16)
                     rows.append(
                         {
-                            "project": project_id,
+                            "project_id": project_id,
+                            "project": project_id.title(),
                             "chain": "celo",
+                            "dataset": "transfers",
+                            "source": "celo_rpc_logs",
+                            "ingested_at": ingested_at,
+                            "block_time": get_block_time(bnum),
+                            "slot": bnum,
+                            "tx_id": tx_hash,
                             "monitored_wallet": w,
                             "direction": direction,
                             "from_owner": _unpad_addr(log["topics"][1]),
                             "to_owner": _unpad_addr(log["topics"][2]),
                             "token": meta["symbol"],
+                            "token_address": caddr,
                             "amount": amount,
                             "amount_usd": amount if meta["stablecoin"] else 0.0,
-                            "tx_hash": tx_hash,
-                            "block_number": bnum,
-                            "block_time": get_block_time(bnum),
-                            "ingested_at": ingested_at,
+                            "success": True,
+                            "fee_lamports": None,
                         }
                     )
 

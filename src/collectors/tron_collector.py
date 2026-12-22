@@ -99,19 +99,25 @@ def collect_tron_trc20(
 
                 rows.append(
                     {
-                        "project": project_id,
+                        "project_id": project_id,
+                        "project": project_id.title(),
                         "chain": "tron",
+                        "dataset": "transfers",
+                        "source": "trongrid_trc20",
+                        "ingested_at": ingested_at,
+                        "block_time": datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms else ingested_at,
+                        "slot": ts_ms,
+                        "tx_id": tx_hash,
                         "monitored_wallet": wallet,
                         "direction": direction,
                         "from_owner": frm,
                         "to_owner": to,
                         "token": meta["symbol"],
+                        "token_address": contract,
                         "amount": amount,
                         "amount_usd": amount if meta["stablecoin"] else 0.0,
-                        "tx_hash": tx_hash,
-                        "block_number": ts_ms,
-                        "block_time": datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms else ingested_at,
-                        "ingested_at": ingested_at,
+                        "success": True,
+                        "fee_lamports": None,
                     }
                 )
 
