@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import requests
 
 PUBLIC_SOL_RPC = "https://api.mainnet-beta.solana.com"
-BATCH_SIZE = 25
+BATCH_SIZE = 5
+BATCH_SLEEP_SEC = 0.35
 MIN_USD_DUST = 0.01
 
 
@@ -31,7 +32,7 @@ def _rpc(url: str, method: str, params: list, retries: int = 4):
     return None
 
 
-def _batch_get_transactions(url: str, sigs: list[str], retries: int = 4) -> list[dict | None]:
+def _batch_get_transactions(url: str, sigs: list[str], retries: int = 6) -> list[dict | None]:
     payload = [
         {
             "jsonrpc": "2.0",
@@ -44,7 +45,7 @@ def _batch_get_transactions(url: str, sigs: list[str], retries: int = 4) -> list
     for attempt in range(retries):
         resp = requests.post(url, json=payload, timeout=45)
         if resp.status_code == 429 and attempt < retries - 1:
-            time.sleep(2.0 * (attempt + 1))
+            time.sleep(2.5 * (attempt + 1))
             continue
         resp.raise_for_status()
         data = resp.json()
@@ -113,6 +114,7 @@ def collect_solana_spl(
         for start in range(0, len(ok_sigs), BATCH_SIZE):
             chunk = ok_sigs[start : start + BATCH_SIZE]
             txs = _batch_get_transactions(url, [s["signature"] for s in chunk])
+            time.sleep(BATCH_SLEEP_SEC)
             for sig_info, tx in zip(chunk, txs):
                 if not tx:
                     continue
