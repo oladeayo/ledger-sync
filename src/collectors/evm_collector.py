@@ -17,6 +17,9 @@ ALCHEMY_HOSTS = {
 
 MIN_USD_DUST = 0.01
 DEFAULT_MAX_PAGES = 50
+# Keep steady-state throughput under Alchemy free tier (300 CU/s).
+# alchemy_getAssetTransfers costs 150 CU per call -> 0.55s spacing caps at ~272 CU/s.
+CALL_SLEEP_SEC = 0.55
 
 
 def _alchemy_url(chain: str, api_key: str) -> str:
@@ -106,6 +109,7 @@ def collect_evm_erc20(
                 if page_key:
                     params["pageKey"] = page_key
                 res = _rpc(url, "alchemy_getAssetTransfers", [params]) or {}
+                time.sleep(CALL_SLEEP_SEC)
                 for tx in res.get("transfers", []):
                     raw_contract = (tx.get("rawContract") or {}).get("address", "").lower()
                     meta = cmap.get(raw_contract)
@@ -195,6 +199,7 @@ def collect_evm_native_internal(
                 if page_key:
                     params["pageKey"] = page_key
                 res = _rpc(url, "alchemy_getAssetTransfers", [params]) or {}
+                time.sleep(CALL_SLEEP_SEC)
                 for tx in res.get("transfers", []):
                     amount = float(tx.get("value") or 0.0)
                     if amount <= 0:

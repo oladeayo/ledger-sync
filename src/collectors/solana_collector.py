@@ -6,8 +6,11 @@ from datetime import datetime, timezone
 import requests
 
 PUBLIC_SOL_RPC = "https://api.mainnet-beta.solana.com"
+# Keep steady-state throughput under Alchemy free tier (300 CU/s).
+# Solana getTransaction costs ~40 CU each -> 5 * 40 = 200 CU/batch; 0.70s spacing caps at ~285 CU/s.
 BATCH_SIZE = 5
-BATCH_SLEEP_SEC = 0.35
+BATCH_SLEEP_SEC = 0.70
+SIG_SLEEP_SEC = 0.20
 MIN_USD_DUST = 0.01
 
 
@@ -103,7 +106,7 @@ def collect_solana_spl(
             sigs = _fetch_new_signatures(
                 url, wallet, new_cursors.get(wallet), max_sigs=max_sigs_per_wallet
             )
-            time.sleep(0.15)
+            time.sleep(SIG_SLEEP_SEC)
         except Exception:
             time.sleep(1.5)
             continue
