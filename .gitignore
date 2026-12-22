@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.cache/
+out/
+*.tmp
+.wrangler/
+node_modules/
+config/projects.json
+config/wallets/

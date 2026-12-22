@@ -1,0 +1,130 @@
+"""Public Celo RPC eth_getLogs collector for verified ERC-20 transfers."""
+
+import time
+from datetime import datetime, timezone
+
+import requests
+
+CELO_RPC = "https://forno.celo.org"
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+CHUNK_SIZE = 50_000
+MIN_USD_DUST = 0.01
+
+
+def _rpc(method: str, params: list, retries: int = 4):
+    payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    for attempt in range(retries):
+        resp = requests.post(CELO_RPC, json=payload, timeout=30)
+        if resp.status_code == 429 and attempt < retries - 1:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        data = resp.json()
+        if "error" in data:
+            raise RuntimeError(f"Celo RPC error {method}: {data['error']}")
+        return data.get("result")
+    return None
+
+
+def _topic_addr(addr: str) -> str:
+    return "0x" + addr.lower().replace("0x", "").zfill(64)
+
+
+def _unpad_addr(topic: str) -> str:
+    return "0x" + topic[-40:].lower()
+
+
+def collect_celo_erc20(
+    project_id: str,
+    wallets: list[str],
+    token_names: list[str],
+    token_cfg: dict,
+    from_block: int = 0,
+    lookback_blocks: int = 500_000,
+) -> tuple[list[dict], int]:
+    latest = int(_rpc("eth_blockNumber", []), 16)
+    start = from_block if from_block > 0 else max(0, latest - lookback_blocks)
+    if start >= latest:
+        return [], latest
+
+    contracts = {}
+    for name in token_names:
+        info = token_cfg.get(name, {})
+        addr = info.get("contracts", {}).get("celo")
+        if addr:
+            contracts[addr.lower()] = {
+                "symbol": name,
+                "decimals": int(info.get("decimals", 6)),
+                "stablecoin": bool(info.get("stablecoin", True)),
+            }
+    if not contracts:
+        return [], latest
+
+    ingested_at = datetime.now(timezone.utc)
+    block_ts_cache: dict[int, datetime] = {}
+    seen = set()
+    rows = []
+
+    def get_block_time(bnum: int) -> datetime:
+        if bnum not in block_ts_cache:
+            blk = _rpc("eth_getBlockByNumber", [hex(bnum), False])
+            ts = int(blk["timestamp"], 16) if blk else int(time.time())
+            block_ts_cache[bnum] = datetime.fromtimestamp(ts, tz=timezone.utc)
+        return block_ts_cache[bnum]
+
+    contract_addrs = list(contracts.keys())
+    for wallet in wallets:
+        w = wallet.lower()
+        t_addr = _topic_addr(w)
+        for cur in range(start, latest + 1, CHUNK_SIZE):
+            end = min(latest, cur + CHUNK_SIZE - 1)
+            for direction, topics in (
+                ("in", [TRANSFER_TOPIC, None, t_addr]),
+                ("out", [TRANSFER_TOPIC, t_addr, None]),
+            ):
+                logs = _rpc(
+                    "eth_getLogs",
+                    [
+                        {
+                            "fromBlock": hex(cur),
+                            "toBlock": hex(end),
+                            "address": contract_addrs,
+                            "topics": topics,
+                        }
+                    ],
+                ) or []
+                for log in logs:
+                    caddr = log["address"].lower()
+                    meta = contracts.get(caddr)
+                    if not meta:
+                        continue
+                    raw_val = int(log["data"], 16) if log.get("data") not in (None, "0x") else 0
+                    amount = raw_val / (10 ** meta["decimals"])
+                    if amount <= MIN_USD_DUST:
+                        continue
+                    tx_hash = log["transactionHash"].lower()
+                    log_idx = int(log["logIndex"], 16)
+                    uid = (tx_hash, log_idx, direction, w)
+                    if uid in seen:
+                        continue
+                    seen.add(uid)
+                    bnum = int(log["blockNumber"], 16)
+                    rows.append(
+                        {
+                            "project": project_id,
+                            "chain": "celo",
+                            "monitored_wallet": w,
+                            "direction": direction,
+                            "from_owner": _unpad_addr(log["topics"][1]),
+                            "to_owner": _unpad_addr(log["topics"][2]),
+                            "token": meta["symbol"],
+                            "amount": amount,
+                            "amount_usd": amount if meta["stablecoin"] else 0.0,
+                            "tx_hash": tx_hash,
+                            "block_number": bnum,
+                            "block_time": get_block_time(bnum),
+                            "ingested_at": ingested_at,
+                        }
+                    )
+
+    return rows, latest

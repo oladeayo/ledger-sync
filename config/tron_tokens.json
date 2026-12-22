@@ -1,0 +1,12 @@
+{
+  "USDT": {
+    "contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    "decimals": 6,
+    "stablecoin": true
+  },
+  "USDC": {
+    "contract": "TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8",
+    "decimals": 6,
+    "stablecoin": true
+  }
+}

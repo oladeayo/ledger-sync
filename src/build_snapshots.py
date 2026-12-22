@@ -1,0 +1,466 @@
+"""Build rich public & private JSON snapshots from curated Parquet in R2.
+
+Honors each project's `visibility` field in config/projects.json:
+  - "public"  -> uploaded to public/products/<id>.json and included in public/overview.json
+  - "private" -> uploaded to private/products/<id>.json only (and deletes any stale public copy)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import duckdb
+from botocore.exceptions import ClientError
+
+from .r2 import get_bucket, load_env, make_s3, sync_config_from_r2
+
+log = logging.getLogger("ledger-sync.snapshots")
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache" / "curated"
+OUT = ROOT / "out"
+CURATED_PREFIX = "curated/"
+
+
+def _money(v) -> float:
+    return round(float(v or 0.0), 2)
+
+
+def _pct(part: float, total: float) -> float:
+    if not total:
+        return 0.0
+    return round((part / total) * 100.0, 2)
+
+
+def _iso(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone.utc)
+        return v.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v)
+
+
+def _clean(v):
+    if isinstance(v, (datetime, date)):
+        return _iso(v)
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return None
+    if isinstance(v, list):
+        return [_clean(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _clean(x) for k, x in v.items()}
+    return v
+
+
+def _query(con, sql: str, params=None) -> list[dict]:
+    cur = con.execute(sql, params or [])
+    cols = [d[0] for d in cur.description]
+    return [_clean(dict(zip(cols, row))) for row in cur.fetchall()]
+
+
+def _growth_pct(cur: float, prev: float):
+    if not prev:
+        return None
+    return round(((cur - prev) / prev) * 100.0, 2)
+
+
+def sync_curated_cache(s3, bucket: str) -> list[Path]:
+    keys = {}
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=CURATED_PREFIX):
+        for obj in page.get("Contents", []):
+            if obj["Key"].endswith(".parquet"):
+                keys[obj["Key"]] = obj["Size"]
+
+    todo = [
+        (k, sz)
+        for k, sz in keys.items()
+        if not ((CACHE / k).exists() and (CACHE / k).stat().st_size == sz)
+    ]
+
+    if CACHE.exists():
+        for path in CACHE.rglob("*.parquet"):
+            rel = path.relative_to(CACHE).as_posix()
+            if rel not in keys:
+                path.unlink()
+
+    def fetch(item):
+        key, _ = item
+        dest = CACHE / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp")
+        s3.download_file(bucket, key, str(tmp))
+        tmp.replace(dest)
+
+    if todo:
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            list(pool.map(fetch, todo))
+        log.info("Synced %d new Parquet files in %.1fs", len(todo), time.time() - t0)
+    log.info("Cache has %d curated Parquet files", len(keys))
+    return sorted(CACHE.rglob("*.parquet"))
+
+
+def _project_meta(projects_cfg: dict) -> dict[str, dict]:
+    meta: dict[str, dict] = {}
+    for cfg in projects_cfg.values():
+        pid = cfg["project_id"]
+        vis = cfg.get("visibility", "public")
+        if pid not in meta:
+            meta[pid] = {
+                "name": cfg.get("name", pid.title()),
+                "visibility": vis,
+                "category": cfg.get("category", "other"),
+            }
+        elif vis == "private":
+            # Any private entry marks the whole project private.
+            meta[pid]["visibility"] = "private"
+    return meta
+
+
+def _analyze_product(con, files: list[str]) -> dict | None:
+    con.read_parquet(files).create_view("_raw", replace=True)
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP VIEW _wallets AS
+        SELECT DISTINCT lower(monitored_wallet) AS addr
+        FROM _raw
+        WHERE monitored_wallet IS NOT NULL
+        """
+    )
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP VIEW _ext AS
+        SELECT *
+        FROM _raw
+        WHERE amount > 0
+          AND NOT (
+              lower(from_owner) IN (SELECT addr FROM _wallets)
+              AND lower(to_owner) IN (SELECT addr FROM _wallets)
+          )
+        """
+    )
+
+    if not con.execute("SELECT count(*) FROM _ext").fetchone()[0]:
+        return None
+
+    internal = _query(
+        con,
+        """
+        SELECT
+            count(*)::BIGINT AS internal_transfers,
+            coalesce(sum(amount_usd), 0) AS internal_volume_usd
+        FROM _raw
+        WHERE amount > 0
+          AND lower(from_owner) IN (SELECT addr FROM _wallets)
+          AND lower(to_owner) IN (SELECT addr FROM _wallets)
+        """,
+    )[0]
+
+    total = _query(
+        con,
+        """
+        SELECT
+            count(*)::BIGINT AS transfers,
+            count(*) FILTER (WHERE direction = 'in')::BIGINT AS transfers_in,
+            count(*) FILTER (WHERE direction = 'out')::BIGINT AS transfers_out,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd,
+            coalesce(avg(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd > 0), 0) AS avg_tx_usd,
+            coalesce(median(amount_usd) FILTER (WHERE direction = 'in' AND amount_usd > 0), 0) AS median_tx_usd,
+            coalesce(max(amount_usd) FILTER (WHERE direction = 'in'), 0) AS max_tx_usd,
+            count(DISTINCT monitored_wallet)::BIGINT AS monitored_wallets,
+            count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT AS counterparties,
+            count(DISTINCT token)::BIGINT AS tokens_count,
+            count(DISTINCT chain)::BIGINT AS chains_count,
+            count(DISTINCT CAST(block_time AS DATE))::BIGINT AS active_days,
+            min(block_time) AS first_block_time,
+            max(block_time) AS last_block_time,
+            max(ingested_at) AS last_ingested_at
+        FROM _ext
+        """,
+    )[0]
+
+    daily = _query(
+        con,
+        """
+        SELECT
+            CAST(block_time AS DATE) AS date,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd,
+            count(DISTINCT monitored_wallet)::BIGINT AS active_wallets,
+            count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT AS active_counterparties
+        FROM _ext
+        GROUP BY 1
+        ORDER BY 1
+        """,
+    )
+    for r in daily:
+        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+            r[k] = _money(r[k])
+
+    monthly = _query(
+        con,
+        """
+        SELECT
+            strftime(DATE_TRUNC('month', block_time), '%Y-%m') AS month,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd,
+            count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT AS unique_counterparties
+        FROM _ext
+        GROUP BY 1
+        ORDER BY 1
+        """,
+    )
+    prev_m = 0.0
+    for r in monthly:
+        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+            r[k] = _money(r[k])
+        r["mom_growth_pct"] = _growth_pct(r["volume_usd"], prev_m)
+        prev_m = r["volume_usd"]
+
+    last_day = date.fromisoformat(daily[-1]["date"])
+    start_7 = last_day - timedelta(days=6)
+    start_prev_7 = start_7 - timedelta(days=7)
+    start_30 = last_day - timedelta(days=29)
+    start_prev_30 = start_30 - timedelta(days=30)
+
+    vol_7 = sum(r["volume_usd"] for r in daily if date.fromisoformat(r["date"]) >= start_7)
+    vol_prev_7 = sum(r["volume_usd"] for r in daily if start_prev_7 <= date.fromisoformat(r["date"]) < start_7)
+    tx_7 = sum(r["transfers"] for r in daily if date.fromisoformat(r["date"]) >= start_7)
+
+    vol_30 = sum(r["volume_usd"] for r in daily if date.fromisoformat(r["date"]) >= start_30)
+    vol_prev_30 = sum(r["volume_usd"] for r in daily if start_prev_30 <= date.fromisoformat(r["date"]) < start_30)
+    tx_30 = sum(r["transfers"] for r in daily if date.fromisoformat(r["date"]) >= start_30)
+
+    peak = max(daily, key=lambda r: r["volume_usd"])
+    total_vol = float(total["inflow_usd"] or 0.0)
+    active_days = max(1, int(total["active_days"] or 1))
+
+    by_chain = _query(
+        con,
+        """
+        SELECT
+            chain,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS inflow_usd,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'out'), 0) AS outflow_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd
+        FROM _ext
+        GROUP BY chain
+        ORDER BY volume_usd DESC
+        """,
+    )
+    for r in by_chain:
+        for k in ("volume_usd", "inflow_usd", "outflow_usd", "gross_flow_usd"):
+            r[k] = _money(r[k])
+        r["share_pct"] = _pct(r["volume_usd"], total_vol)
+
+    by_token = _query(
+        con,
+        """
+        SELECT
+            token,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+            coalesce(sum(amount_usd), 0) AS gross_flow_usd
+        FROM _ext
+        GROUP BY token
+        ORDER BY volume_usd DESC
+        """,
+    )
+    for r in by_token:
+        r["volume_usd"] = _money(r["volume_usd"])
+        r["gross_flow_usd"] = _money(r["gross_flow_usd"])
+        r["share_pct"] = _pct(r["volume_usd"], total_vol)
+
+    inflow = _money(total["inflow_usd"])
+    outflow = _money(total["outflow_usd"])
+
+    return {
+        "totals": {
+            "transfers": total["transfers"],
+            "transfers_in": total["transfers_in"],
+            "transfers_out": total["transfers_out"],
+            "volume_usd": inflow,
+            "inflow_usd": inflow,
+            "outflow_usd": outflow,
+            "net_flow_usd": _money(inflow - outflow),
+            "gross_flow_usd": _money(total["gross_flow_usd"]),
+            "avg_tx_usd": _money(total["avg_tx_usd"]),
+            "median_tx_usd": _money(total["median_tx_usd"]),
+            "max_tx_usd": _money(total["max_tx_usd"]),
+            "internal_transfers": internal["internal_transfers"],
+            "internal_volume_usd": _money(internal["internal_volume_usd"]),
+            "monitored_wallets": total["monitored_wallets"],
+            "counterparties": total["counterparties"],
+            "tokens_count": total["tokens_count"],
+            "chains_count": total["chains_count"],
+            "active_days": total["active_days"],
+            "txs_per_day": round(total["transfers"] / active_days, 2),
+            "avg_daily_volume_usd": _money(total_vol / active_days),
+            "peak_day": {"date": peak["date"], "volume_usd": peak["volume_usd"]},
+            "volume_7d_usd": _money(vol_7),
+            "volume_7d_growth_pct": _growth_pct(vol_7, vol_prev_7),
+            "transfers_7d": tx_7,
+            "volume_30d_usd": _money(vol_30),
+            "volume_30d_growth_pct": _growth_pct(vol_30, vol_prev_30),
+            "transfers_30d": tx_30,
+            "first_block_time": total["first_block_time"],
+            "last_block_time": total["last_block_time"],
+            "last_ingested_at": total["last_ingested_at"],
+        },
+        "chains": by_chain,
+        "tokens": by_token,
+        "monthly": monthly,
+        "daily": daily,
+    }
+
+
+def _upload_json(s3, bucket: str, key: str, payload: dict, is_public: bool) -> None:
+    cache_ctrl = "public, max-age=300, s-maxage=300" if is_public else "private, no-store"
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        ContentType="application/json; charset=utf-8",
+        CacheControl=cache_ctrl,
+    )
+
+
+def _delete_stale_public(s3, bucket: str, pid: str, mask_logs: bool = False) -> None:
+    key = f"public/products/{pid}.json"
+    try:
+        s3.head_object(Bucket=bucket, Key=key)
+    except ClientError:
+        return
+    s3.delete_object(Bucket=bucket, Key=key)
+    if mask_logs:
+        log.warning("Removed stale public snapshot for a private source")
+    else:
+        log.warning("Removed stale public snapshot for private project: %s", key)
+
+
+def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: bool = False) -> None:
+    env = load_env(ROOT / ".env")
+    bucket = get_bucket(env)
+    mask_logs = env.get("CI", "").lower() == "true"
+    s3 = make_s3(env) if (not skip_sync or upload or sync_config) else None
+
+    if sync_config and s3:
+        n_cfg = sync_config_from_r2(s3, bucket, ROOT / "config")
+        log.info("Synced %d config files from R2", n_cfg)
+
+    projects_cfg = json.loads((ROOT / "config" / "projects.json").read_text(encoding="utf-8"))
+    meta_map = _project_meta(projects_cfg)
+
+    if skip_sync:
+        parquet_files = sorted(CACHE.rglob("*.parquet"))
+    else:
+        parquet_files = sync_curated_cache(s3, bucket)
+
+    by_project: dict[str, list[str]] = defaultdict(list)
+    for p in parquet_files:
+        rel = p.relative_to(CACHE).parts
+        if len(rel) >= 3 and rel[0] == "curated" and "transfers" in rel:
+            by_project[rel[1]].append(p.as_posix())
+
+    con = duckdb.connect()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    public_summaries = []
+    private_count = 0
+
+    (OUT / "public" / "products").mkdir(parents=True, exist_ok=True)
+    (OUT / "private" / "products").mkdir(parents=True, exist_ok=True)
+
+    for pid, files in sorted(by_project.items()):
+        data = _analyze_product(con, files)
+        if not data:
+            log.info("[%s] skipped (no external transfers > 0)", pid)
+            continue
+        pmeta = meta_map.get(pid, {"name": pid.title(), "visibility": "public", "category": "other"})
+        visibility = pmeta["visibility"]
+        is_pub = visibility == "public"
+
+        payload = {
+            "id": pid,
+            "name": pmeta["name"],
+            "category": pmeta["category"],
+            "visibility": visibility,
+            "updated_at": now_iso,
+            **data,
+        }
+        out_path = OUT / visibility / "products" / f"{pid}.json"
+        out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+
+        if upload and s3:
+            _upload_json(s3, bucket, f"{visibility}/products/{pid}.json", payload, is_public=is_pub)
+            if not is_pub:
+                _delete_stale_public(s3, bucket, pid, mask_logs=mask_logs)
+
+        if is_pub:
+            public_summaries.append(
+                {
+                    "id": pid,
+                    "name": payload["name"],
+                    "category": pmeta["category"],
+                    "volume_usd": data["totals"]["volume_usd"],
+                    "volume_7d_usd": data["totals"]["volume_7d_usd"],
+                    "volume_30d_usd": data["totals"]["volume_30d_usd"],
+                    "volume_30d_growth_pct": data["totals"]["volume_30d_growth_pct"],
+                    "transfers": data["totals"]["transfers"],
+                    "avg_tx_usd": data["totals"]["avg_tx_usd"],
+                    "chains_count": data["totals"]["chains_count"],
+                    "last_block_time": data["totals"]["last_block_time"],
+                }
+            )
+        else:
+            private_count += 1
+        label = f"source-{len(public_summaries) + private_count}" if mask_logs else pid
+        log.info(
+            "[%s] %-14s $%14s | %8d txs | %d chains",
+            visibility.upper().ljust(7),
+            label,
+            f"{data['totals']['volume_usd']:,.2f}",
+            data["totals"]["transfers"],
+            data["totals"]["chains_count"],
+        )
+
+    public_summaries.sort(key=lambda x: -x["volume_usd"])
+    overview = {
+        "updated_at": now_iso,
+        "products_count": len(public_summaries),
+        "total_volume_usd": _money(sum(p["volume_usd"] for p in public_summaries)),
+        "total_volume_7d_usd": _money(sum(p["volume_7d_usd"] for p in public_summaries)),
+        "total_volume_30d_usd": _money(sum(p["volume_30d_usd"] for p in public_summaries)),
+        "products": public_summaries,
+    }
+    (OUT / "public" / "overview.json").write_text(
+        json.dumps(overview, separators=(",", ":")), encoding="utf-8"
+    )
+    if upload and s3:
+        _upload_json(s3, bucket, "public/overview.json", overview, is_public=True)
+
+    log.info("Done: %d public, %d private snapshots.", len(public_summaries), private_count)
