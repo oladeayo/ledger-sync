@@ -117,40 +117,78 @@ def sync_curated_cache(s3, bucket: str) -> list[Path]:
     return sorted(CACHE.rglob("*.parquet"))
 
 
-def _load_ngn_fx(s3, bucket: str) -> tuple[dict[str, float], float]:
-    """Load daily USD-per-NGN table from R2 state/fx_prices.json + live fallback."""
-    ngn: dict[str, float] = {}
+FX_TOKEN_TO_FIAT = {
+    "CNGN": "NGN",
+    "NGNC": "NGN",
+    "NGNM": "NGN",
+    "CKES": "KES",
+    "KESM": "KES",
+    "CZAR": "ZAR",
+    "ZARM": "ZAR",
+    "ZARP": "ZAR",
+    "ZARU": "ZAR",
+    "CGHS": "GHS",
+    "GHSM": "GHS",
+    "NTZS": "TZS",
+    "EXOF": "XOF",
+    "XOFM": "XOF",
+}
+
+
+def _load_fx_table(s3, bucket: str) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    """Load daily USD-per-fiat rates for all African currencies from R2 + live fallback."""
+    table: dict[str, dict[str, float]] = {}
     if s3:
         try:
             obj = s3.get_object(Bucket=bucket, Key="state/fx_prices.json")
             raw = obj["Body"].read()
             FX_CACHE.parent.mkdir(parents=True, exist_ok=True)
             FX_CACHE.write_bytes(raw)
-            ngn = {k: float(v) for k, v in (json.loads(raw.decode("utf-8")).get("NGN") or {}).items()}
+            parsed = json.loads(raw.decode("utf-8"))
+            for sym, days in parsed.items():
+                if isinstance(days, dict) and days:
+                    table[sym.upper()] = {k: float(v) for k, v in days.items()}
         except Exception as exc:
             log.warning("Could not load state/fx_prices.json from R2: %s", type(exc).__name__)
-    if not ngn and FX_CACHE.exists():
+    if not table and FX_CACHE.exists():
         try:
-            ngn = {k: float(v) for k, v in (json.loads(FX_CACHE.read_text(encoding="utf-8")).get("NGN") or {}).items()}
+            parsed = json.loads(FX_CACHE.read_text(encoding="utf-8"))
+            for sym, days in parsed.items():
+                if isinstance(days, dict) and days:
+                    table[sym.upper()] = {k: float(v) for k, v in days.items()}
         except Exception:
             pass
 
-    fallback = ngn[max(ngn)] if ngn else (1.0 / 1550.0)
+    fallbacks: dict[str, float] = {sym: days[max(days)] for sym, days in table.items() if days}
     try:
         resp = requests.get("https://open.er-api.com/v6/latest/USD", timeout=10)
         if resp.status_code == 200:
-            ngn_per_usd = float((resp.json().get("rates") or {}).get("NGN") or 0.0)
-            if ngn_per_usd > 0:
-                fallback = 1.0 / ngn_per_usd
+            rates = resp.json().get("rates") or {}
+            for sym in set(FX_TOKEN_TO_FIAT.values()):
+                units_per_usd = float(rates.get(sym) or 0.0)
+                if units_per_usd > 0:
+                    fallbacks[sym] = 1.0 / units_per_usd
     except Exception:
         pass
-    return ngn, fallback
+    return table, fallbacks
 
 
-def _register_ngn_fx(con, ngn_map: dict[str, float]) -> None:
-    con.execute("CREATE OR REPLACE TEMP TABLE _fx_ngn (day VARCHAR, usd_per_ngn DOUBLE)")
-    if ngn_map:
-        con.executemany("INSERT INTO _fx_ngn VALUES (?, ?)", list(ngn_map.items()))
+def _register_fx_tables(con, fx_table: dict[str, dict[str, float]], fallbacks: dict[str, float]) -> None:
+    con.execute("CREATE OR REPLACE TEMP TABLE _fx_map (token VARCHAR, fiat VARCHAR)")
+    con.executemany("INSERT INTO _fx_map VALUES (?, ?)", list(FX_TOKEN_TO_FIAT.items()))
+
+    con.execute("CREATE OR REPLACE TEMP TABLE _fx_daily (fiat VARCHAR, day VARCHAR, usd_per_unit DOUBLE)")
+    rows = [
+        (sym, day, rate)
+        for sym, days in fx_table.items()
+        for day, rate in days.items()
+    ]
+    if rows:
+        con.executemany("INSERT INTO _fx_daily VALUES (?, ?, ?)", rows)
+
+    con.execute("CREATE OR REPLACE TEMP TABLE _fx_fallback (fiat VARCHAR, usd_per_unit DOUBLE)")
+    if fallbacks:
+        con.executemany("INSERT INTO _fx_fallback VALUES (?, ?)", list(fallbacks.items()))
 
 
 def _project_meta(projects_cfg: dict) -> dict[str, dict]:
@@ -179,7 +217,6 @@ def _analyze_product(
     con,
     files: list[str],
     allowed_chains: set[str] | None = None,
-    ngn_fallback: float = 1.0 / 1550.0,
 ) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
     chain_filter_sql = ""
@@ -192,9 +229,9 @@ def _analyze_product(
         SELECT
             r.* EXCLUDE (amount_usd),
             CASE
-                WHEN upper(coalesce(r.token, '')) = 'CNGN'
+                WHEN fm.fiat IS NOT NULL
                      AND coalesce(r.amount_usd, 0) = 0
-                THEN r.amount * coalesce(fx.usd_per_ngn, {ngn_fallback:.12f})
+                THEN r.amount * coalesce(fd.usd_per_unit, fb.usd_per_unit, 0)
                 ELSE coalesce(r.amount_usd, 0)
             END AS amount_usd
         FROM (
@@ -213,8 +250,12 @@ def _analyze_product(
               AND coalesce(success, true) = true
             ORDER BY ingested_at DESC
         ) r
-        LEFT JOIN _fx_ngn fx
-          ON CAST(r.block_time AS DATE)::VARCHAR = fx.day
+        LEFT JOIN _fx_map fm
+          ON upper(coalesce(r.token, '')) = fm.token
+        LEFT JOIN _fx_daily fd
+          ON fm.fiat = fd.fiat AND CAST(r.block_time AS DATE)::VARCHAR = fd.day
+        LEFT JOIN _fx_fallback fb
+          ON fm.fiat = fb.fiat
         WHERE 1 = 1 {chain_filter_sql}
         """
     )
@@ -475,9 +516,9 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             by_project[rel[1]].append(p.as_posix())
 
     con = duckdb.connect()
-    ngn_map, ngn_fallback = _load_ngn_fx(s3, bucket)
-    _register_ngn_fx(con, ngn_map)
-    log.info("Loaded %d daily NGN FX rates (fallback 1 USD = %.2f NGN)", len(ngn_map), 1.0 / ngn_fallback)
+    fx_table, fx_fallbacks = _load_fx_table(s3, bucket)
+    _register_fx_tables(con, fx_table, fx_fallbacks)
+    log.info("Loaded daily FX rates for %d currencies (%s)", len(fx_table), ", ".join(sorted(fx_table)))
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     public_summaries = []
     private_count = 0
@@ -491,7 +532,6 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             con,
             files,
             allowed_chains=pmeta.get("chains") or None,
-            ngn_fallback=ngn_fallback,
         )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
