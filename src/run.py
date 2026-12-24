@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from .build_snapshots import build_snapshots
+from .collect_markets import collect_markets
 from .collectors.registry import REGISTRY, CollectContext, get_collector
 from .r2 import (
     get_bucket,
@@ -306,6 +307,10 @@ def main() -> None:
     p_bld.add_argument("--no-upload", action="store_true", help="Build locally without uploading")
     p_bld.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
 
+    p_mkt = sub.add_parser("markets", help="Fetch prediction-market catalogs into R2 public JSON")
+    p_mkt.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
+    p_mkt.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
+
     args = parser.parse_args()
     _setup_logging(args.verbose)
 
@@ -331,6 +336,11 @@ def main() -> None:
             skip_sync=args.skip_sync,
             upload=not args.no_upload,
             sync_config=args.sync_config,
+        )
+    elif args.cmd == "markets":
+        collect_markets(
+            sync_config=args.sync_config,
+            upload=not args.no_upload,
         )
 
 

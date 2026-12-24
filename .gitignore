@@ -7,4 +7,5 @@ out/
 .wrangler/
 node_modules/
 config/projects.json
+config/markets.json
 config/wallets/
