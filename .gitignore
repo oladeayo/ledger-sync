@@ -8,4 +8,5 @@ out/
 node_modules/
 config/projects.json
 config/markets.json
+config/stablecoins.json
 config/wallets/

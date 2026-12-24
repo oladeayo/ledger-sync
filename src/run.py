@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .build_snapshots import build_snapshots
 from .collect_markets import collect_markets
+from .collect_stablecoins import collect_stablecoins
 from .collectors.registry import REGISTRY, CollectContext, get_collector
 from .r2 import (
     get_bucket,
@@ -311,6 +312,10 @@ def main() -> None:
     p_mkt.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
     p_mkt.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
 
+    p_stb = sub.add_parser("stablecoins", help="Fetch regional stablecoin supply and market cap into R2")
+    p_stb.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
+    p_stb.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
+
     args = parser.parse_args()
     _setup_logging(args.verbose)
 
@@ -339,6 +344,11 @@ def main() -> None:
         )
     elif args.cmd == "markets":
         collect_markets(
+            sync_config=args.sync_config,
+            upload=not args.no_upload,
+        )
+    elif args.cmd == "stablecoins":
+        collect_stablecoins(
             sync_config=args.sync_config,
             upload=not args.no_upload,
         )
