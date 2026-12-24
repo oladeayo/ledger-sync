@@ -251,6 +251,8 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "methodology": dict(cfg.get("methodology", {})),
                 "historical_chain_scale": dict(cfg.get("historical_chain_scale", {})),
                 "historical_scale_before": cfg.get("historical_scale_before"),
+                "show_deposit_frequency": bool(cfg.get("show_deposit_frequency", True)),
+                "frequency_tiers": cfg.get("frequency_tiers", "standard"),
             }
         else:
             if vis == "private":
@@ -265,7 +267,104 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 meta[pid]["historical_chain_scale"].update(cfg["historical_chain_scale"])
             if cfg.get("historical_scale_before"):
                 meta[pid]["historical_scale_before"] = cfg["historical_scale_before"]
+            if "show_deposit_frequency" in cfg:
+                meta[pid]["show_deposit_frequency"] = bool(cfg["show_deposit_frequency"])
+            if "frequency_tiers" in cfg:
+                meta[pid]["frequency_tiers"] = cfg["frequency_tiers"]
     return meta
+
+
+def _compute_deposit_frequency(con, last_day: date, start_date: date | None, tiers_mode: str = "standard") -> list[dict]:
+    where_date = f"AND CAST(block_time AS DATE) >= DATE '{start_date.isoformat()}'" if start_date else ""
+    start_30 = last_day - timedelta(days=29)
+    if tiers_mode == "compact":
+        tier_case = """
+            CASE
+                WHEN dep_count = 1 THEN '1 deposit (one-time)'
+                WHEN dep_count = 2 THEN '2 deposits'
+                WHEN dep_count BETWEEN 3 AND 5 THEN '3-5 deposits'
+                WHEN dep_count BETWEEN 6 AND 10 THEN '6-10 deposits'
+                ELSE '11+ deposits'
+            END AS tier,
+            CASE
+                WHEN dep_count = 1 THEN 1
+                WHEN dep_count = 2 THEN 2
+                WHEN dep_count BETWEEN 3 AND 5 THEN 3
+                WHEN dep_count BETWEEN 6 AND 10 THEN 4
+                ELSE 5
+            END AS sort_order,
+        """
+    else:
+        tier_case = """
+            CASE
+                WHEN dep_count = 1 THEN '1 deposit (one-time)'
+                WHEN dep_count = 2 THEN '2 deposits'
+                WHEN dep_count BETWEEN 3 AND 5 THEN '3-5 deposits'
+                WHEN dep_count BETWEEN 6 AND 10 THEN '6-10 deposits'
+                WHEN dep_count BETWEEN 11 AND 25 THEN '11-25 deposits'
+                ELSE '26+ deposits'
+            END AS tier,
+            CASE
+                WHEN dep_count = 1 THEN 1
+                WHEN dep_count = 2 THEN 2
+                WHEN dep_count BETWEEN 3 AND 5 THEN 3
+                WHEN dep_count BETWEEN 6 AND 10 THEN 4
+                WHEN dep_count BETWEEN 11 AND 25 THEN 5
+                ELSE 6
+            END AS sort_order,
+        """
+
+    rows = _query(
+        con,
+        f"""
+        WITH per_wallet AS (
+            SELECT
+                lower(coalesce(from_owner, '')) AS cp,
+                count(*)::BIGINT AS dep_count,
+                coalesce(sum(amount_usd), 0) AS lifetime_usd,
+                coalesce(avg(amount_usd), 0) AS avg_tx_usd,
+                min(CAST(block_time AS DATE)) AS first_day,
+                max(CAST(block_time AS DATE)) AS last_day
+            FROM _ext
+            WHERE direction = 'in'
+              AND amount_usd > 0
+              AND coalesce(from_owner, '') <> ''
+              {where_date}
+            GROUP BY 1
+        ),
+        tiered AS (
+            SELECT
+                {tier_case}
+                lifetime_usd,
+                avg_tx_usd,
+                CASE WHEN last_day >= DATE '{start_30.isoformat()}' THEN 1 ELSE 0 END AS is_active_30d,
+                datediff('day', first_day, last_day) AS span_days
+            FROM per_wallet
+        )
+        SELECT
+            tier,
+            count(*)::BIGINT AS wallets,
+            coalesce(sum(lifetime_usd), 0) AS total_deposited_usd,
+            coalesce(median(lifetime_usd), 0) AS median_lifetime_usd,
+            coalesce(avg(avg_tx_usd), 0) AS avg_tx_usd,
+            coalesce(avg(is_active_30d) * 100.0, 0) AS active_30d_pct,
+            coalesce(median(span_days), 0) AS median_span_days
+        FROM tiered
+        GROUP BY tier, sort_order
+        ORDER BY sort_order
+        """,
+    )
+    tot_w = sum(int(r["wallets"] or 0) for r in rows)
+    tot_v = sum(float(r["total_deposited_usd"] or 0.0) for r in rows)
+    for r in rows:
+        r["wallet_share_pct"] = _pct(r["wallets"], tot_w)
+        r["total_deposited_usd"] = _money(r["total_deposited_usd"])
+        r["volume_share_pct"] = _pct(r["total_deposited_usd"], tot_v)
+        r["median_lifetime_usd"] = _money(r["median_lifetime_usd"])
+        r["avg_tx_usd"] = _money(r["avg_tx_usd"])
+        r["active_30d_pct"] = round(float(r["active_30d_pct"] or 0.0), 1)
+        r["median_span_days"] = int(round(float(r["median_span_days"] or 0.0)))
+    return rows
 
 
 def _analyze_product(
@@ -276,6 +375,8 @@ def _analyze_product(
     retail_cap_usd: float = 5000.0,
     historical_chain_scale: dict[str, float] | None = None,
     historical_scale_before: str | None = None,
+    show_deposit_frequency: bool = True,
+    frequency_tiers: str = "standard",
 ) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
     chain_filter_sql = ""
@@ -608,70 +709,16 @@ def _analyze_product(
         "definition": "Returning wallets are distinct external addresses with 2+ transfers or activity on 2+ distinct days.",
     }
 
-    deposit_frequency = _query(
-        con,
-        f"""
-        WITH per_wallet AS (
-            SELECT
-                lower(coalesce(from_owner, '')) AS cp,
-                count(*)::BIGINT AS dep_count,
-                coalesce(sum(amount_usd), 0) AS lifetime_usd,
-                coalesce(avg(amount_usd), 0) AS avg_tx_usd,
-                min(CAST(block_time AS DATE)) AS first_day,
-                max(CAST(block_time AS DATE)) AS last_day
-            FROM _ext
-            WHERE direction = 'in'
-              AND amount_usd > 0
-              AND coalesce(from_owner, '') <> ''
-            GROUP BY 1
-        ),
-        tiered AS (
-            SELECT
-                CASE
-                    WHEN dep_count = 1 THEN '1 deposit (one-time)'
-                    WHEN dep_count = 2 THEN '2 deposits'
-                    WHEN dep_count BETWEEN 3 AND 5 THEN '3-5 deposits'
-                    WHEN dep_count BETWEEN 6 AND 10 THEN '6-10 deposits'
-                    WHEN dep_count BETWEEN 11 AND 25 THEN '11-25 deposits'
-                    ELSE '26+ deposits'
-                END AS tier,
-                CASE
-                    WHEN dep_count = 1 THEN 1
-                    WHEN dep_count = 2 THEN 2
-                    WHEN dep_count BETWEEN 3 AND 5 THEN 3
-                    WHEN dep_count BETWEEN 6 AND 10 THEN 4
-                    WHEN dep_count BETWEEN 11 AND 25 THEN 5
-                    ELSE 6
-                END AS sort_order,
-                lifetime_usd,
-                avg_tx_usd,
-                CASE WHEN last_day >= DATE '{start_30.isoformat()}' THEN 1 ELSE 0 END AS is_active_30d,
-                datediff('day', first_day, last_day) AS span_days
-            FROM per_wallet
-        )
-        SELECT
-            tier,
-            count(*)::BIGINT AS wallets,
-            coalesce(sum(lifetime_usd), 0) AS total_deposited_usd,
-            coalesce(median(lifetime_usd), 0) AS median_lifetime_usd,
-            coalesce(avg(avg_tx_usd), 0) AS avg_tx_usd,
-            coalesce(avg(is_active_30d) * 100.0, 0) AS active_30d_pct,
-            coalesce(median(span_days), 0) AS median_span_days
-        FROM tiered
-        GROUP BY tier, sort_order
-        ORDER BY sort_order
-        """,
-    )
-    freq_total_wallets = sum(int(r["wallets"] or 0) for r in deposit_frequency)
-    freq_total_vol = sum(float(r["total_deposited_usd"] or 0.0) for r in deposit_frequency)
-    for r in deposit_frequency:
-        r["wallet_share_pct"] = _pct(r["wallets"], freq_total_wallets)
-        r["total_deposited_usd"] = _money(r["total_deposited_usd"])
-        r["volume_share_pct"] = _pct(r["total_deposited_usd"], freq_total_vol)
-        r["median_lifetime_usd"] = _money(r["median_lifetime_usd"])
-        r["avg_tx_usd"] = _money(r["avg_tx_usd"])
-        r["active_30d_pct"] = round(float(r["active_30d_pct"] or 0.0), 1)
-        r["median_span_days"] = int(round(float(r["median_span_days"] or 0.0)))
+    deposit_frequency: list[dict] = []
+    deposit_frequency_by_period: dict[str, list[dict]] = {}
+    if show_deposit_frequency:
+        deposit_frequency_by_period = {
+            "all_time": _compute_deposit_frequency(con, last_day, None, frequency_tiers),
+            "365d": _compute_deposit_frequency(con, last_day, last_day - timedelta(days=364), frequency_tiers),
+            "90d": _compute_deposit_frequency(con, last_day, last_day - timedelta(days=89), frequency_tiers),
+            "30d": _compute_deposit_frequency(con, last_day, last_day - timedelta(days=29), frequency_tiers),
+        }
+        deposit_frequency = deposit_frequency_by_period["all_time"]
 
     wallets = _query(
         con,
@@ -811,6 +858,7 @@ def _analyze_product(
         "tokens": by_token,
         "deposit_buckets": deposit_buckets,
         "deposit_frequency": deposit_frequency,
+        "deposit_frequency_by_period": deposit_frequency_by_period,
         "retention": retention,
         "wallets": wallets,
         "recent_txs": recent_txs,
@@ -892,6 +940,8 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             retail_cap_usd=pmeta.get("retail_cap_usd", 5000.0),
             historical_chain_scale=pmeta.get("historical_chain_scale") or None,
             historical_scale_before=pmeta.get("historical_scale_before") or None,
+            show_deposit_frequency=pmeta.get("show_deposit_frequency", True),
+            frequency_tiers=pmeta.get("frequency_tiers", "standard"),
         )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
