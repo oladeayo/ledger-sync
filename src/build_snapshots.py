@@ -249,6 +249,8 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "exclude_counterparties": {a.lower() for a in cfg.get("exclude_counterparties", [])},
                 "retail_cap_usd": float(cfg.get("retail_cap_usd", 5000.0)),
                 "methodology": dict(cfg.get("methodology", {})),
+                "historical_chain_scale": dict(cfg.get("historical_chain_scale", {})),
+                "historical_scale_before": cfg.get("historical_scale_before"),
             }
         else:
             if vis == "private":
@@ -259,6 +261,10 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 meta[pid]["retail_cap_usd"] = float(cfg["retail_cap_usd"])
             if cfg.get("methodology"):
                 meta[pid]["methodology"].update(cfg["methodology"])
+            if cfg.get("historical_chain_scale"):
+                meta[pid]["historical_chain_scale"].update(cfg["historical_chain_scale"])
+            if cfg.get("historical_scale_before"):
+                meta[pid]["historical_scale_before"] = cfg["historical_scale_before"]
     return meta
 
 
@@ -268,6 +274,8 @@ def _analyze_product(
     allowed_chains: set[str] | None = None,
     exclude_counterparties: set[str] | None = None,
     retail_cap_usd: float = 5000.0,
+    historical_chain_scale: dict[str, float] | None = None,
+    historical_scale_before: str | None = None,
 ) -> dict | None:
     con.read_parquet(files, union_by_name=True).create_view("_raw_all", replace=True)
     chain_filter_sql = ""
@@ -278,17 +286,29 @@ def _analyze_product(
     if exclude_counterparties:
         quoted_ex = ", ".join(f"'{a.lower()}'" for a in sorted(exclude_counterparties))
         excl_sql = f"AND lower(coalesce(r.from_owner, '')) NOT IN ({quoted_ex}) AND lower(coalesce(r.to_owner, '')) NOT IN ({quoted_ex})"
+    scale_expr = "1.0"
+    if historical_chain_scale and historical_scale_before:
+        whens = " ".join(
+            f"WHEN lower(coalesce(r.chain, '')) = '{c.lower()}' THEN {float(f):.6f}"
+            for c, f in sorted(historical_chain_scale.items())
+        )
+        scale_expr = (
+            f"CASE WHEN CAST(r.block_time AS DATE) < DATE '{historical_scale_before}' "
+            f"THEN CASE {whens} ELSE 1.0 END ELSE 1.0 END"
+        )
     con.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _raw AS
         SELECT
             r.* EXCLUDE (amount_usd),
-            CASE
-                WHEN fm.fiat IS NOT NULL
-                     AND coalesce(r.amount_usd, 0) = 0
-                THEN r.amount * coalesce(fd.usd_per_unit, fb.usd_per_unit, 0)
-                ELSE coalesce(r.amount_usd, 0)
-            END AS amount_usd
+            (
+                CASE
+                    WHEN fm.fiat IS NOT NULL
+                         AND coalesce(r.amount_usd, 0) = 0
+                    THEN r.amount * coalesce(fd.usd_per_unit, fb.usd_per_unit, 0)
+                    ELSE coalesce(r.amount_usd, 0)
+                END
+            ) * ({scale_expr}) AS amount_usd
         FROM (
             SELECT DISTINCT ON (
                 lower(coalesce(chain, '')),
@@ -804,6 +824,8 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             allowed_chains=pmeta.get("chains") or None,
             exclude_counterparties=pmeta.get("exclude_counterparties") or None,
             retail_cap_usd=pmeta.get("retail_cap_usd", 5000.0),
+            historical_chain_scale=pmeta.get("historical_chain_scale") or None,
+            historical_scale_before=pmeta.get("historical_scale_before") or None,
         )
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
