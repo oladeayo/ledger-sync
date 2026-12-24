@@ -248,6 +248,7 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "chains": set(chains),
                 "exclude_counterparties": {a.lower() for a in cfg.get("exclude_counterparties", [])},
                 "retail_cap_usd": float(cfg.get("retail_cap_usd", 5000.0)),
+                "methodology": dict(cfg.get("methodology", {})),
             }
         else:
             if vis == "private":
@@ -256,6 +257,8 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
             meta[pid]["exclude_counterparties"].update(a.lower() for a in cfg.get("exclude_counterparties", []))
             if "retail_cap_usd" in cfg:
                 meta[pid]["retail_cap_usd"] = float(cfg["retail_cap_usd"])
+            if cfg.get("methodology"):
+                meta[pid]["methodology"].update(cfg["methodology"])
     return meta
 
 
@@ -722,6 +725,7 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             "category": pmeta["category"],
             "visibility": visibility,
             "updated_at": now_iso,
+            "methodology": pmeta.get("methodology") or {},
             **data,
         }
         out_path = OUT / visibility / "products" / f"{pid}.json"
@@ -747,6 +751,8 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
                     "avg_tx_usd": data["totals"]["avg_tx_usd"],
                     "chains_count": data["totals"]["chains_count"],
                     "last_block_time": data["totals"]["last_block_time"],
+                    "headline_metric": (pmeta.get("methodology") or {}).get("headline_metric", "inflow_usd"),
+                    "flow_scope": (pmeta.get("methodology") or {}).get("flow_scope", "inflow_only"),
                 }
             )
         else:
