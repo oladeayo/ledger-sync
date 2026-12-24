@@ -608,6 +608,71 @@ def _analyze_product(
         "definition": "Returning wallets are distinct external addresses with 2+ transfers or activity on 2+ distinct days.",
     }
 
+    deposit_frequency = _query(
+        con,
+        f"""
+        WITH per_wallet AS (
+            SELECT
+                lower(coalesce(from_owner, '')) AS cp,
+                count(*)::BIGINT AS dep_count,
+                coalesce(sum(amount_usd), 0) AS lifetime_usd,
+                coalesce(avg(amount_usd), 0) AS avg_tx_usd,
+                min(CAST(block_time AS DATE)) AS first_day,
+                max(CAST(block_time AS DATE)) AS last_day
+            FROM _ext
+            WHERE direction = 'in'
+              AND amount_usd > 0
+              AND coalesce(from_owner, '') <> ''
+            GROUP BY 1
+        ),
+        tiered AS (
+            SELECT
+                CASE
+                    WHEN dep_count = 1 THEN '1 deposit (one-time)'
+                    WHEN dep_count = 2 THEN '2 deposits'
+                    WHEN dep_count BETWEEN 3 AND 5 THEN '3-5 deposits'
+                    WHEN dep_count BETWEEN 6 AND 10 THEN '6-10 deposits'
+                    WHEN dep_count BETWEEN 11 AND 25 THEN '11-25 deposits'
+                    ELSE '26+ deposits'
+                END AS tier,
+                CASE
+                    WHEN dep_count = 1 THEN 1
+                    WHEN dep_count = 2 THEN 2
+                    WHEN dep_count BETWEEN 3 AND 5 THEN 3
+                    WHEN dep_count BETWEEN 6 AND 10 THEN 4
+                    WHEN dep_count BETWEEN 11 AND 25 THEN 5
+                    ELSE 6
+                END AS sort_order,
+                lifetime_usd,
+                avg_tx_usd,
+                CASE WHEN last_day >= DATE '{start_30.isoformat()}' THEN 1 ELSE 0 END AS is_active_30d,
+                datediff('day', first_day, last_day) AS span_days
+            FROM per_wallet
+        )
+        SELECT
+            tier,
+            count(*)::BIGINT AS wallets,
+            coalesce(sum(lifetime_usd), 0) AS total_deposited_usd,
+            coalesce(median(lifetime_usd), 0) AS median_lifetime_usd,
+            coalesce(avg(avg_tx_usd), 0) AS avg_tx_usd,
+            coalesce(avg(is_active_30d) * 100.0, 0) AS active_30d_pct,
+            coalesce(median(span_days), 0) AS median_span_days
+        FROM tiered
+        GROUP BY tier, sort_order
+        ORDER BY sort_order
+        """,
+    )
+    freq_total_wallets = sum(int(r["wallets"] or 0) for r in deposit_frequency)
+    freq_total_vol = sum(float(r["total_deposited_usd"] or 0.0) for r in deposit_frequency)
+    for r in deposit_frequency:
+        r["wallet_share_pct"] = _pct(r["wallets"], freq_total_wallets)
+        r["total_deposited_usd"] = _money(r["total_deposited_usd"])
+        r["volume_share_pct"] = _pct(r["total_deposited_usd"], freq_total_vol)
+        r["median_lifetime_usd"] = _money(r["median_lifetime_usd"])
+        r["avg_tx_usd"] = _money(r["avg_tx_usd"])
+        r["active_30d_pct"] = round(float(r["active_30d_pct"] or 0.0), 1)
+        r["median_span_days"] = int(round(float(r["median_span_days"] or 0.0)))
+
     wallets = _query(
         con,
         f"""
@@ -745,6 +810,7 @@ def _analyze_product(
         "chains": by_chain,
         "tokens": by_token,
         "deposit_buckets": deposit_buckets,
+        "deposit_frequency": deposit_frequency,
         "retention": retention,
         "wallets": wallets,
         "recent_txs": recent_txs,
