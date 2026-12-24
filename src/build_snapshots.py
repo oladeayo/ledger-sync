@@ -277,11 +277,32 @@ def _analyze_product(
                 lower(coalesce(from_owner, '')),
                 lower(coalesce(to_owner, '')),
                 upper(coalesce(token, '')),
-                round(coalesce(amount, 0), 6)
-            ) *
-            FROM _raw_all
-            WHERE coalesce(amount, 0) > 0.01
-              AND coalesce(success, true) = true
+                round(coalesce(amount, 0), 6),
+                dup_seq
+            ) * EXCLUDE (dup_seq)
+            FROM (
+                SELECT
+                    *,
+                    CASE
+                        WHEN coalesce(source, '') IN ('evm_fee_scaled', 'celo_fee_scaled')
+                        THEN ROW_NUMBER() OVER (
+                            PARTITION BY
+                                ingested_at,
+                                lower(coalesce(chain, '')),
+                                coalesce(tx_id, ''),
+                                lower(coalesce(monitored_wallet, '')),
+                                lower(coalesce(direction, '')),
+                                lower(coalesce(from_owner, '')),
+                                lower(coalesce(to_owner, '')),
+                                upper(coalesce(token, '')),
+                                round(coalesce(amount, 0), 6)
+                        )
+                        ELSE 1
+                    END AS dup_seq
+                FROM _raw_all
+                WHERE coalesce(amount, 0) > 0.01
+                  AND coalesce(success, true) = true
+            )
             ORDER BY ingested_at DESC
         ) r
         LEFT JOIN _fx_map fm
