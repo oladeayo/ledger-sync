@@ -458,6 +458,21 @@ def _analyze_product(
     vol_prev_30 = sum(r["volume_usd"] for r in daily if start_prev_30 <= date.fromisoformat(r["date"]) < start_30)
     tx_30 = sum(r["transfers"] for r in daily if date.fromisoformat(r["date"]) >= start_30)
 
+    active_users_7d = con.execute(
+        f"""
+        SELECT count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT
+        FROM _ext
+        WHERE CAST(block_time AS DATE) >= DATE '{start_7.isoformat()}'
+        """
+    ).fetchone()[0]
+    active_users_30d = con.execute(
+        f"""
+        SELECT count(DISTINCT CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END)::BIGINT
+        FROM _ext
+        WHERE CAST(block_time AS DATE) >= DATE '{start_30.isoformat()}'
+        """
+    ).fetchone()[0]
+
     peak = max(daily, key=lambda r: r["volume_usd"])
     total_vol = float(total["inflow_usd"] or 0.0)
     active_days = max(1, int(total["active_days"] or 1))
@@ -625,9 +640,12 @@ def _analyze_product(
             "volume_7d_usd": _money(vol_7),
             "volume_7d_growth_pct": _growth_pct(vol_7, vol_prev_7),
             "transfers_7d": tx_7,
+            "active_users_7d": int(active_users_7d or 0),
             "volume_30d_usd": _money(vol_30),
             "volume_30d_growth_pct": _growth_pct(vol_30, vol_prev_30),
             "transfers_30d": tx_30,
+            "active_users_30d": int(active_users_30d or 0),
+            "active_wallets_definition": "Distinct external counterparty addresses interacting with monitored product wallets (excludes internal transfers and dust <= 0.01).",
             "first_block_time": total["first_block_time"],
             "last_block_time": total["last_block_time"],
             "last_ingested_at": total["last_ingested_at"],
