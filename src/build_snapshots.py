@@ -119,6 +119,7 @@ def sync_curated_cache(s3, bucket: str) -> list[Path]:
 
 
 FX_TOKEN_TO_FIAT = {
+    # African local-currency stablecoins
     "CNGN": "NGN",
     "NGNC": "NGN",
     "NGNM": "NGN",
@@ -133,7 +134,24 @@ FX_TOKEN_TO_FIAT = {
     "NTZS": "TZS",
     "EXOF": "XOF",
     "XOFM": "XOF",
+    # Non-African local-currency stablecoins
+    "BRLA": "BRL",
+    "WBRL": "BRL",
+    "BRS": "BRL",
+    "IDRX": "IDR",
+    "WARS": "ARS",
+    "WMXN": "MXN",
+    "WCOP": "COP",
+    "COPM": "COP",
+    "JPYDF": "JPY",
+    "AUDD": "AUD",
+    "AUDX": "AUD",
+    "MYRC": "MYR",
+    "VGBP": "GBP",
+    "VCHF": "CHF",
+    # Crypto
     "ETH": "ETH",
+    "WETH": "ETH",
 }
 
 
