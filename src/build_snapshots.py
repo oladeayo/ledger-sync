@@ -812,6 +812,138 @@ def _analyze_product(
         tx["amount"] = round(float(tx["amount"] or 0.0), 6)
         tx["amount_usd"] = _money(tx["amount_usd"])
 
+    # --- Editorial Insights (#1 concentration, #2 heatmap, #3 new vs returning volume, #5 quarterly streak, #6 quarterly chain migration) ---
+    top10_row = _query(
+        con,
+        """
+        WITH cp_vol AS (
+            SELECT
+                lower(coalesce(from_owner, '')) AS cp,
+                coalesce(sum(amount_usd), 0) AS vol
+            FROM _ext
+            WHERE direction = 'in' AND amount_usd > 0 AND coalesce(from_owner, '') <> ''
+            GROUP BY 1
+            ORDER BY vol DESC
+            LIMIT 10
+        )
+        SELECT coalesce(sum(vol), 0) AS top10_usd FROM cp_vol
+        """,
+    )[0]
+    concentration_top10_pct = _pct(float(top10_row["top10_usd"] or 0.0), total_vol)
+
+    # #2 Activity heatmap: day_of_week (0=Sun..6=Sat) x hour (UTC)
+    activity_heatmap = _query(
+        con,
+        """
+        SELECT
+            dayofweek(block_time)::INT AS dow,
+            hour(block_time)::INT AS hour_utc,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd
+        FROM _ext
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+        """,
+    )
+    for h in activity_heatmap:
+        h["volume_usd"] = _money(h["volume_usd"])
+
+    # #3 Monthly New vs Returning volume split (inflows only)
+    new_vs_returning_monthly = _query(
+        con,
+        """
+        WITH first_seen AS (
+            SELECT
+                lower(coalesce(from_owner, '')) AS cp,
+                DATE_TRUNC('month', min(block_time)) AS first_month
+            FROM _ext
+            WHERE direction = 'in' AND amount_usd > 0 AND coalesce(from_owner, '') <> ''
+            GROUP BY 1
+        )
+        SELECT
+            strftime(DATE_TRUNC('month', e.block_time), '%Y-%m') AS month,
+            coalesce(sum(e.amount_usd) FILTER (WHERE DATE_TRUNC('month', e.block_time) = f.first_month), 0) AS new_volume_usd,
+            coalesce(sum(e.amount_usd) FILTER (WHERE DATE_TRUNC('month', e.block_time) > f.first_month), 0) AS returning_volume_usd,
+            count(DISTINCT lower(e.from_owner)) FILTER (WHERE DATE_TRUNC('month', e.block_time) = f.first_month)::BIGINT AS new_wallets,
+            count(DISTINCT lower(e.from_owner)) FILTER (WHERE DATE_TRUNC('month', e.block_time) > f.first_month)::BIGINT AS returning_wallets
+        FROM _ext e
+        JOIN first_seen f ON lower(coalesce(e.from_owner, '')) = f.cp
+        WHERE e.direction = 'in' AND e.amount_usd > 0 AND coalesce(e.from_owner, '') <> ''
+        GROUP BY 1
+        ORDER BY 1
+        """,
+    )
+    for m in new_vs_returning_monthly:
+        nv = _money(m["new_volume_usd"])
+        rv = _money(m["returning_volume_usd"])
+        m["new_volume_usd"] = nv
+        m["returning_volume_usd"] = rv
+        m["returning_share_pct"] = _pct(rv, nv + rv)
+
+    # #5 Power-user streak: active in all 3 of the last 3 calendar months ending at last_day
+    m0 = date(last_day.year, last_day.month, 1)
+    m1 = (m0 - timedelta(days=1)).replace(day=1)
+    m2 = (m1 - timedelta(days=1)).replace(day=1)
+    streak_row = _query(
+        con,
+        f"""
+        WITH m_cp AS (
+            SELECT
+                lower(coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '')) AS cp,
+                count(DISTINCT DATE_TRUNC('month', block_time))::INT AS active_months
+            FROM _ext
+            WHERE CAST(block_time AS DATE) >= DATE '{m2.isoformat()}'
+              AND CAST(block_time AS DATE) <= DATE '{last_day.isoformat()}'
+              AND coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '') <> ''
+            GROUP BY 1
+        )
+        SELECT
+            count(*) FILTER (WHERE active_months >= 3)::BIGINT AS active_3_of_3_months,
+            count(*) FILTER (WHERE active_months >= 2)::BIGINT AS active_2_of_3_months,
+            count(*)::BIGINT AS active_any_3_months
+        FROM m_cp
+        """,
+    )[0]
+
+    # #6 Quarterly chain migration trend (share % by chain per quarter)
+    chain_migration_quarterly = _query(
+        con,
+        """
+        WITH q AS (
+            SELECT
+                strftime(DATE_TRUNC('quarter', block_time), '%Y') || '-Q' || quarter(block_time)::VARCHAR AS quarter,
+                chain,
+                coalesce(sum(amount_usd) FILTER (WHERE direction = 'in'), 0) AS volume_usd,
+                count(*)::BIGINT AS transfers
+            FROM _ext
+            GROUP BY 1, 2
+        ),
+        qt AS (
+            SELECT quarter, sum(volume_usd) AS q_total FROM q GROUP BY 1
+        )
+        SELECT q.quarter, q.chain, q.volume_usd, q.transfers,
+               CASE WHEN qt.q_total > 0 THEN round((q.volume_usd / qt.q_total) * 100.0, 2) ELSE 0.0 END AS share_pct
+        FROM q JOIN qt ON q.quarter = qt.quarter
+        WHERE q.volume_usd > 0
+        ORDER BY q.quarter, q.volume_usd DESC
+        """,
+    )
+    for r in chain_migration_quarterly:
+        r["volume_usd"] = _money(r["volume_usd"])
+
+    insights = {
+        "concentration_top10_pct": concentration_top10_pct,
+        "activity_heatmap": activity_heatmap,
+        "new_vs_returning_monthly": new_vs_returning_monthly,
+        "streaks": {
+            "window_months": [m2.strftime("%Y-%m"), m1.strftime("%Y-%m"), m0.strftime("%Y-%m")],
+            "active_3_of_3_months": int(streak_row["active_3_of_3_months"] or 0),
+            "active_2_of_3_months": int(streak_row["active_2_of_3_months"] or 0),
+            "active_any_3_months": int(streak_row["active_any_3_months"] or 0),
+        },
+        "chain_migration_quarterly": chain_migration_quarterly,
+    }
+
     inflow = _money(total["inflow_usd"])
     outflow = _money(total["outflow_usd"])
 
@@ -862,6 +994,7 @@ def _analyze_product(
         "retention": retention,
         "wallets": wallets,
         "recent_txs": recent_txs,
+        "insights": insights,
         "monthly": monthly,
         "daily": daily,
     }
