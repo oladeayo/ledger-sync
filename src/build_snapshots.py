@@ -516,6 +516,78 @@ def _analyze_product(
         r["gross_flow_usd"] = _money(r["gross_flow_usd"])
         r["share_pct"] = _pct(r["volume_usd"], total_vol)
 
+    deposit_buckets = _query(
+        con,
+        """
+        WITH binned AS (
+            SELECT
+                CASE
+                    WHEN amount_usd < 50 THEN '<$50'
+                    WHEN amount_usd < 250 THEN '$50-$250'
+                    WHEN amount_usd < 1000 THEN '$250-$1K'
+                    WHEN amount_usd < 5000 THEN '$1K-$5K'
+                    WHEN amount_usd < 25000 THEN '$5K-$25K'
+                    ELSE '$25K+'
+                END AS bucket,
+                CASE
+                    WHEN amount_usd < 50 THEN 1
+                    WHEN amount_usd < 250 THEN 2
+                    WHEN amount_usd < 1000 THEN 3
+                    WHEN amount_usd < 5000 THEN 4
+                    WHEN amount_usd < 25000 THEN 5
+                    ELSE 6
+                END AS sort_order,
+                amount_usd,
+                lower(coalesce(from_owner, '')) AS cp
+            FROM _ext
+            WHERE direction = 'in' AND amount_usd > 0
+        )
+        SELECT
+            bucket,
+            count(*)::BIGINT AS transfers,
+            coalesce(sum(amount_usd), 0) AS volume_usd,
+            count(DISTINCT cp)::BIGINT AS wallets
+        FROM binned
+        GROUP BY bucket, sort_order
+        ORDER BY sort_order
+        """,
+    )
+    for b in deposit_buckets:
+        b["volume_usd"] = _money(b["volume_usd"])
+        b["share_pct"] = _pct(b["volume_usd"], total_vol)
+
+    retention_row = _query(
+        con,
+        f"""
+        WITH cp_stats AS (
+            SELECT
+                lower(coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '')) AS cp,
+                count(*)::BIGINT AS tx_count,
+                count(DISTINCT CAST(block_time AS DATE))::BIGINT AS active_days,
+                max(CAST(block_time AS DATE)) AS last_day
+            FROM _ext
+            WHERE coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '') <> ''
+            GROUP BY 1
+        )
+        SELECT
+            count(*)::BIGINT AS total_wallets,
+            count(*) FILTER (WHERE active_days >= 2 OR tx_count >= 2)::BIGINT AS returning_wallets,
+            count(*) FILTER (WHERE active_days = 1 AND tx_count = 1)::BIGINT AS one_time_wallets,
+            count(*) FILTER (WHERE last_day >= DATE '{start_30.isoformat()}' AND (active_days >= 2 OR tx_count >= 2))::BIGINT AS returning_wallets_30d
+        FROM cp_stats
+        """,
+    )[0]
+    ret_total = int(retention_row["total_wallets"] or 0)
+    ret_returning = int(retention_row["returning_wallets"] or 0)
+    retention = {
+        "total_wallets": ret_total,
+        "returning_wallets": ret_returning,
+        "one_time_wallets": int(retention_row["one_time_wallets"] or 0),
+        "returning_wallets_30d": int(retention_row["returning_wallets_30d"] or 0),
+        "repeat_rate_pct": _pct(ret_returning, ret_total),
+        "definition": "Returning wallets are distinct external addresses with 2+ transfers or activity on 2+ distinct days.",
+    }
+
     wallets = _query(
         con,
         f"""
@@ -652,6 +724,8 @@ def _analyze_product(
         },
         "chains": by_chain,
         "tokens": by_token,
+        "deposit_buckets": deposit_buckets,
+        "retention": retention,
         "wallets": wallets,
         "recent_txs": recent_txs,
         "monthly": monthly,

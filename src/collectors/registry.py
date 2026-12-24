@@ -74,7 +74,7 @@ def _run_evm(ctx: CollectContext) -> CollectResult:
     if from_block > 0:
         from_block += 1
 
-    if chain == "celo":
+    if chain == "celo" and not ctx.api_key:
         rows, latest_block = collect_celo_erc20(
             project_id=ctx.project_id,
             wallets=ctx.wallets,
@@ -115,7 +115,7 @@ def _run_evm_fee_scaled(ctx: CollectContext) -> CollectResult:
         raise ValueError(f"Invalid fee_bps={fee_bps} for {ctx.project_key}/{chain}")
     multiplier = 10_000.0 / fee_bps
 
-    if chain == "celo":
+    if chain == "celo" and not ctx.api_key:
         rows, latest_block = collect_celo_erc20(
             project_id=ctx.project_id,
             wallets=ctx.wallets,

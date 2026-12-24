@@ -13,6 +13,7 @@ ALCHEMY_HOSTS = {
     "arbitrum": "arb-mainnet.g.alchemy.com",
     "optimism": "opt-mainnet.g.alchemy.com",
     "avalanche": "avax-mainnet.g.alchemy.com",
+    "celo": "celo-mainnet.g.alchemy.com",
 }
 
 MIN_USD_DUST = 0.01
