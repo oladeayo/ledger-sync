@@ -44,5 +44,31 @@
       "celo": "0xf6829d7393dae24509eb1e52ee8e572e2e271a4f",
       "polygon": "0x52828daa48c1a9a06f37500882b42daf0be04c3b"
     }
+  },
+  "ZARP": {
+    "decimals": 18,
+    "stablecoin": false,
+    "price_symbol": "ZAR",
+    "contracts": {
+      "base": "0xb755506531786c8ac63b756bab1ac387bacb0c04",
+      "ethereum": "0xb755506531786c8ac63b756bab1ac387bacb0c04"
+    }
+  },
+  "ZARU": {
+    "decimals": 18,
+    "stablecoin": false,
+    "price_symbol": "ZAR",
+    "contracts": {
+      "base": "0xe205b4e7ac03e3f7b2060c3edf2171aa7126c0d5",
+      "ethereum": "0xe205b4e7ac03e3f7b2060c3edf2171aa7126c0d5"
+    }
+  },
+  "nTZS": {
+    "decimals": 18,
+    "stablecoin": false,
+    "price_symbol": "TZS",
+    "contracts": {
+      "base": "0xf476ba983de2f1ad532380630e2cf1d1b8b10688"
+    }
   }
 }

@@ -98,7 +98,7 @@ def cmd_validate() -> None:
                 wallets = _load_json(wp)
                 if len(wallets) != len({w.lower() for w in wallets}):
                     errors.append(f"{key}: duplicate wallets inside '{wfile}'")
-        if cfg.get("kind") == "evm":
+        if cfg.get("kind") in ("evm", "evm_fee_scaled"):
             for t in cfg.get("tokens", []):
                 if t not in evm_tokens:
                     errors.append(f"{key}: unknown EVM token '{t}'")
@@ -266,7 +266,7 @@ def cmd_collect_kind(kind: str, full_backfill: bool = False, sync_config: bool =
         log.info("Synced %d config files from R2", n)
 
     projects = _load_json(ROOT / "config" / "projects.json")
-    kinds = ("evm", "evm_native_internal") if kind == "evm" else (kind,)
+    kinds = ("evm", "evm_native_internal", "evm_fee_scaled") if kind == "evm" else (kind,)
     keys = [k for k, cfg in sorted(projects.items()) if cfg.get("kind") in kinds]
     log.info("Running %d sources for kind=%s", len(keys), kind)
     failures = 0

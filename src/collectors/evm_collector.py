@@ -70,6 +70,10 @@ def collect_evm_erc20(
     api_key: str,
     from_block: int = 0,
     max_pages: int = DEFAULT_MAX_PAGES,
+    directions: tuple[str, ...] = ("in", "out"),
+    min_dust: float = MIN_USD_DUST,
+    value_multiplier: float = 1.0,
+    source_name: str = "alchemy_wallet_monitor",
 ) -> tuple[list[dict], int]:
     """Fetch ERC-20 transfers strictly filtered to verified token contracts."""
     if chain not in ALCHEMY_HOSTS:
@@ -89,9 +93,11 @@ def collect_evm_erc20(
     rows = []
     hit_cap = False
 
+    dir_map = (("in", "toAddress"), ("out", "fromAddress"))
+    active_dirs = [pair for pair in dir_map if pair[0] in directions]
     for wallet in wallets:
         w = wallet.lower()
-        for direction, addr_key in (("in", "toAddress"), ("out", "fromAddress")):
+        for direction, addr_key in active_dirs:
             page_key = None
             pages = 0
             while pages < max_pages:
@@ -115,9 +121,10 @@ def collect_evm_erc20(
                     meta = cmap.get(raw_contract)
                     if not meta:
                         continue
-                    amount = float(tx.get("value") or 0.0)
-                    if amount <= MIN_USD_DUST:
+                    raw_amount = float(tx.get("value") or 0.0)
+                    if raw_amount <= min_dust:
                         continue
+                    amount = raw_amount * value_multiplier
                     tx_hash = (tx.get("hash") or "").lower()
                     uid = (tx_hash, tx.get("uniqueId", ""), direction, w)
                     if uid in seen:
@@ -132,7 +139,7 @@ def collect_evm_erc20(
                             "project": project_id.title(),
                             "chain": chain,
                             "dataset": "transfers",
-                            "source": "alchemy_wallet_monitor",
+                            "source": source_name,
                             "ingested_at": ingested_at,
                             "block_time": _parse_ts((tx.get("metadata") or {}).get("blockTimestamp")),
                             "slot": block_num,
@@ -180,9 +187,11 @@ def collect_evm_native_internal(
     rows = []
     hit_cap = False
 
+    dir_map = (("in", "toAddress"), ("out", "fromAddress"))
+    active_dirs = [pair for pair in dir_map if pair[0] in directions]
     for wallet in wallets:
         w = wallet.lower()
-        for direction, addr_key in (("in", "toAddress"), ("out", "fromAddress")):
+        for direction, addr_key in active_dirs:
             page_key = None
             pages = 0
             while pages < max_pages:

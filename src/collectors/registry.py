@@ -101,6 +101,55 @@ def _run_evm(ctx: CollectContext) -> CollectResult:
     )
 
 
+@register_collector("evm_fee_scaled")
+def _run_evm_fee_scaled(ctx: CollectContext) -> CollectResult:
+    """Track fee-recipient inflows and scale by 1 / fee_bps to derive swap volume."""
+    chain = ctx.chain or ""
+    from_block = 0 if ctx.full_backfill else int(ctx.state.get("last_block", 0))
+    if from_block > 0:
+        from_block += 1
+
+    net_bps = ctx.cfg.get("network_fee_bps", {})
+    fee_bps = float(net_bps.get(chain, ctx.cfg.get("fee_bps", 2.0)))
+    if fee_bps <= 0:
+        raise ValueError(f"Invalid fee_bps={fee_bps} for {ctx.project_key}/{chain}")
+    multiplier = 10_000.0 / fee_bps
+
+    if chain == "celo":
+        rows, latest_block = collect_celo_erc20(
+            project_id=ctx.project_id,
+            wallets=ctx.wallets,
+            token_names=ctx.cfg.get("tokens", ["USDC", "USDT"]),
+            token_cfg=ctx.evm_tokens,
+            from_block=from_block,
+            directions=("in",),
+            min_dust=0.0,
+            value_multiplier=multiplier,
+            source_name="celo_fee_scaled",
+        )
+    else:
+        rows, latest_block = collect_evm_erc20(
+            project_id=ctx.project_id,
+            chain=chain,
+            wallets=ctx.wallets,
+            token_names=ctx.cfg.get("tokens", ["USDC", "USDT"]),
+            token_cfg=ctx.evm_tokens,
+            api_key=ctx.api_key,
+            from_block=from_block,
+            directions=("in",),
+            min_dust=0.0,
+            value_multiplier=multiplier,
+            source_name="evm_fee_scaled",
+        )
+
+    return CollectResult(
+        chain=chain,
+        rows=rows,
+        next_state={"last_block": latest_block},
+        state_key=f"{ctx.project_key}/{chain}",
+    )
+
+
 @register_collector("evm_native_internal")
 def _run_evm_internal(ctx: CollectContext) -> CollectResult:
     chain = ctx.chain or "ethereum"

@@ -55,6 +55,10 @@ def collect_celo_erc20(
     token_cfg: dict,
     from_block: int = 0,
     lookback_blocks: int = 20_000,
+    directions: tuple[str, ...] = ("in", "out"),
+    min_dust: float = MIN_USD_DUST,
+    value_multiplier: float = 1.0,
+    source_name: str = "celo_rpc_logs",
 ) -> tuple[list[dict], int]:
     latest = int(_rpc("eth_blockNumber", []), 16)
     start = from_block if from_block > 0 else max(0, latest - lookback_blocks)
@@ -92,10 +96,12 @@ def collect_celo_erc20(
         t_addr = _topic_addr(w)
         for cur in range(start, latest + 1, CHUNK_SIZE):
             end = min(latest, cur + CHUNK_SIZE - 1)
-            for direction, topics in (
-                ("in", [TRANSFER_TOPIC, None, t_addr]),
-                ("out", [TRANSFER_TOPIC, t_addr, None]),
-            ):
+            dir_specs = []
+            if "in" in directions:
+                dir_specs.append(("in", [TRANSFER_TOPIC, None, t_addr]))
+            if "out" in directions:
+                dir_specs.append(("out", [TRANSFER_TOPIC, t_addr, None]))
+            for direction, topics in dir_specs:
                 logs = _rpc(
                     "eth_getLogs",
                     [
@@ -113,9 +119,10 @@ def collect_celo_erc20(
                     if not meta:
                         continue
                     raw_val = int(log["data"], 16) if log.get("data") not in (None, "0x") else 0
-                    amount = raw_val / (10 ** meta["decimals"])
-                    if amount <= MIN_USD_DUST:
+                    raw_amount = raw_val / (10 ** meta["decimals"])
+                    if raw_amount <= min_dust:
                         continue
+                    amount = raw_amount * value_multiplier
                     tx_hash = log["transactionHash"].lower()
                     log_idx = int(log["logIndex"], 16)
                     uid = (tx_hash, log_idx, direction, w)
@@ -129,7 +136,7 @@ def collect_celo_erc20(
                             "project": project_id.title(),
                             "chain": "celo",
                             "dataset": "transfers",
-                            "source": "celo_rpc_logs",
+                            "source": source_name,
                             "ingested_at": ingested_at,
                             "block_time": get_block_time(bnum),
                             "slot": bnum,
