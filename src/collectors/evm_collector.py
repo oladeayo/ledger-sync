@@ -188,11 +188,9 @@ def collect_evm_native_internal(
     rows = []
     hit_cap = False
 
-    dir_map = (("in", "toAddress"), ("out", "fromAddress"))
-    active_dirs = [pair for pair in dir_map if pair[0] in directions]
     for wallet in wallets:
         w = wallet.lower()
-        for direction, addr_key in active_dirs:
+        for direction, addr_key in (("in", "toAddress"), ("out", "fromAddress")):
             page_key = None
             pages = 0
             while pages < max_pages:
