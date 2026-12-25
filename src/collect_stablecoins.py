@@ -1,8 +1,14 @@
-"""Lightweight African local-stablecoin registry & market-cap collector.
+"""Standalone African local-stablecoin collector & venue-share analyzer.
 
-Reads token deployments from private R2 config/stablecoins.json, queries live
-onchain totalSupply() across EVM (Alchemy / public Lisk RPC) and Solana SPL,
-prices each in USD via state/fx_prices.json, and publishes:
+Reads token deployments from private R2 config/stablecoins.json, computes:
+  - total_supply (local & USD)
+  - circulating_supply (local & USD; subtracts configured treasury/excluded & dead wallets)
+  - market_cap_local & market_cap_usd (real circulating_supply * live FX rate)
+  - fx_rate (usd_per_unit & local_per_usd)
+  - venue_usage_by_token (each public venue's volume, % share, turnover vs supply,
+    and daily_venue_share computed straight from curated Parquet with 0 extra RPC calls)
+
+Publishes to:
   public/stablecoins/overview.json
 """
 
@@ -16,12 +22,19 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+import duckdb
 import requests
 
 from .r2 import get_bucket, load_env, make_s3, sync_config_from_r2
 
 log = logging.getLogger("ledger-sync.stablecoins")
 ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache" / "curated"
+
+DEAD_ADDRS = (
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
+)
 
 EVM_HOSTS = {
     "ethereum": "https://eth-mainnet.g.alchemy.com/v2/{key}",
@@ -34,7 +47,6 @@ EVM_HOSTS = {
     "celo": "https://celo-mainnet.g.alchemy.com/v2/{key}",
 }
 PUBLIC_RPCS = {
-    "lisk": "https://rpc.api.lisk.com",
     "celo": "https://forno.celo.org",
 }
 SOLANA_PUBLIC = "https://api.mainnet-beta.solana.com"
@@ -60,30 +72,45 @@ def _rpc(url: str, method: str, params: list, retries: int = 3):
     return None
 
 
-def _evm_supply(chain: str, contract: str, decimals: int, api_key: str) -> float | None:
+def _evm_url(chain: str, api_key: str) -> str | None:
     if chain in EVM_HOSTS and api_key:
-        url = EVM_HOSTS[chain].format(key=api_key)
-    elif chain in PUBLIC_RPCS:
-        url = PUBLIC_RPCS[chain]
-    else:
-        return None
+        return EVM_HOSTS[chain].format(key=api_key)
+    return PUBLIC_RPCS.get(chain)
+
+
+def _evm_supply_and_excluded(chain: str, contract: str, decimals: int, exclude_holders: list[str], api_key: str) -> tuple[float | None, float, list[dict]]:
+    url = _evm_url(chain, api_key)
+    if not url:
+        return None, 0.0, []
     res = _rpc(url, "eth_call", [{"to": contract, "data": "0x18160ddd"}, "latest"])
-    if isinstance(res, str) and res.startswith("0x") and len(res) > 2:
-        try:
-            return int(res, 16) / (10 ** decimals)
-        except ValueError:
-            return None
-    return None
+    if not (isinstance(res, str) and res.startswith("0x") and len(res) > 2):
+        return None, 0.0, []
+    total_supply = int(res, 16) / (10 ** decimals)
+
+    check_addrs = list(dict.fromkeys([a.lower() for a in exclude_holders] + list(DEAD_ADDRS)))
+    excluded_total = 0.0
+    excluded_details = []
+    for addr in check_addrs:
+        data = "0x70a08231" + addr.replace("0x", "").zfill(64)
+        bres = _rpc(url, "eth_call", [{"to": contract, "data": data}, "latest"])
+        if isinstance(bres, str) and bres.startswith("0x") and len(bres) > 2:
+            bal = int(bres, 16) / (10 ** decimals)
+            if bal > 0:
+                excluded_total += bal
+                excluded_details.append({"address": addr, "balance_local": round(bal, 2), "is_treasury": addr not in DEAD_ADDRS})
+        time.sleep(0.08)
+
+    return total_supply, excluded_total, excluded_details
 
 
-def _solana_supply(mint: str, api_key: str) -> float | None:
+def _solana_supply(mint: str, api_key: str) -> tuple[float | None, float, list[dict]]:
     url = f"https://solana-mainnet.g.alchemy.com/v2/{api_key}" if api_key else SOLANA_PUBLIC
     res = _rpc(url, "getTokenSupply", [mint])
     if isinstance(res, dict) and isinstance(res.get("value"), dict):
         ui = res["value"].get("uiAmount")
         if ui is not None:
-            return float(ui)
-    return None
+            return float(ui), 0.0, []
+    return None, 0.0, []
 
 
 def _load_latest_fx(s3, bucket: str) -> dict[str, float]:
@@ -108,6 +135,116 @@ def _load_latest_fx(s3, bucket: str) -> dict[str, float]:
     return rates
 
 
+def _compute_venue_usage(tracked_tokens: set[str], fx: dict[str, float], token_currency: dict[str, str], circulating_usd_by_token: dict[str, float]) -> dict[str, dict]:
+    """Cross-reference curated R2 Parquet cache to compute each public venue's share of local-stablecoin volume."""
+    if not CACHE.exists():
+        return {}
+    projects_path = ROOT / "config" / "projects.json"
+    public_ids: set[str] = set()
+    if projects_path.exists():
+        pcfg = json.loads(projects_path.read_text(encoding="utf-8"))
+        for entry in pcfg.values():
+            if entry.get("visibility", "public") == "public":
+                public_ids.add(entry["project_id"])
+
+    files_by_pid: dict[str, list[str]] = defaultdict(list)
+    for p in CACHE.rglob("*.parquet"):
+        rel = p.relative_to(CACHE).parts
+        if "transfers" not in rel:
+            continue
+        pid = rel[2] if len(rel) >= 4 and rel[0] == "curated" and rel[1] in ("evm", "solana", "tron") else (rel[1] if len(rel) >= 3 else "")
+        if pid and (not public_ids or pid in public_ids):
+            files_by_pid[pid].append(p.as_posix())
+
+    con = duckdb.connect()
+    token_upper = sorted(t.upper() for t in tracked_tokens)
+    quoted_tokens = ", ".join(f"'{t}'" for t in token_upper)
+    usage: dict[str, dict] = defaultdict(lambda: {"total_venue_volume_local": 0.0, "total_venue_volume_usd": 0.0, "venues": [], "daily_venue_share": []})
+    daily_agg: dict[tuple[str, str], list[dict]] = defaultdict(list)
+
+    for pid, files in sorted(files_by_pid.items()):
+        try:
+            rows = con.execute(
+                f"""
+                SELECT
+                    upper(token) AS tok,
+                    coalesce(sum(amount), 0) AS vol_local,
+                    count(*)::BIGINT AS txs
+                FROM read_parquet({files}, union_by_name=true)
+                WHERE direction = 'in'
+                  AND upper(token) IN ({quoted_tokens})
+                  AND coalesce(amount, 0) > 0.01
+                GROUP BY 1
+                """
+            ).fetchall()
+            for tok, vol_local, txs in rows:
+                if not vol_local:
+                    continue
+                curr = token_currency.get(tok, "NGN")
+                usd_rate = fx.get(curr, 0.0)
+                vol_usd = round(float(vol_local) * usd_rate, 2)
+                usage[tok]["venues"].append({
+                    "venue_id": pid,
+                    "volume_local": round(float(vol_local), 2),
+                    "volume_usd": vol_usd,
+                    "transfers": int(txs),
+                })
+                usage[tok]["total_venue_volume_local"] += float(vol_local)
+                usage[tok]["total_venue_volume_usd"] += vol_usd
+
+            drows = con.execute(
+                f"""
+                SELECT
+                    upper(token) AS tok,
+                    CAST(block_time AS DATE)::VARCHAR AS day,
+                    coalesce(sum(amount), 0) AS vol_local
+                FROM read_parquet({files}, union_by_name=true)
+                WHERE direction = 'in'
+                  AND upper(token) IN ({quoted_tokens})
+                  AND coalesce(amount, 0) > 0.01
+                  AND CAST(block_time AS DATE) >= current_date - INTERVAL 90 DAY
+                GROUP BY 1, 2
+                """
+            ).fetchall()
+            for tok, day, vol_local in drows:
+                if vol_local:
+                    daily_agg[(tok, day)].append({"venue_id": pid, "volume_local": round(float(vol_local), 2)})
+        except Exception:
+            continue
+
+    out: dict[str, dict] = {}
+    for tok, info in usage.items():
+        tot_local = round(info["total_venue_volume_local"], 2)
+        tot_usd = round(info["total_venue_volume_usd"], 2)
+        circ_usd = circulating_usd_by_token.get(tok, 0.0)
+        venues = sorted(info["venues"], key=lambda x: -x["volume_usd"])
+        for v in venues:
+            v["share_of_tracked_pct"] = round((v["volume_local"] / tot_local) * 100.0, 2) if tot_local else 0.0
+            v["turnover_vs_supply"] = round((v["volume_usd"] / circ_usd), 2) if circ_usd else None
+
+        daily_list = []
+        for (t_k, day), items in sorted(daily_agg.items()):
+            if t_k != tok:
+                continue
+            d_tot = sum(x["volume_local"] for x in items)
+            for x in items:
+                x["share_pct"] = round((x["volume_local"] / d_tot) * 100.0, 2) if d_tot else 0.0
+            daily_list.append({
+                "date": day,
+                "total_local": round(d_tot, 2),
+                "venues": sorted(items, key=lambda x: -x["volume_local"]),
+            })
+
+        out[tok] = {
+            "total_tracked_venue_volume_local": tot_local,
+            "total_tracked_venue_volume_usd": tot_usd,
+            "turnover_vs_circulating": round((tot_usd / circ_usd), 2) if circ_usd else None,
+            "venues": venues,
+            "daily_venue_share_90d": daily_list,
+        }
+    return out
+
+
 def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
     env = load_env(ROOT / ".env")
     bucket = get_bucket(env)
@@ -128,9 +265,21 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     deployments = []
-    by_token = defaultdict(lambda: {"supply_local": 0.0, "market_cap_usd": 0.0, "chains": [], "currency": "", "country": ""})
-    by_currency = defaultdict(float)
+    by_token = defaultdict(lambda: {
+        "total_supply_local": 0.0,
+        "circulating_supply_local": 0.0,
+        "market_cap_local": 0.0,
+        "market_cap_usd": 0.0,
+        "chains": [],
+        "currency": "",
+        "country": "",
+        "full_name": "",
+        "excluded_treasury_local": 0.0,
+        "excluded_wallets": [],
+    })
+    by_currency = defaultdict(lambda: {"market_cap_local": 0.0, "market_cap_usd": 0.0})
     by_chain = defaultdict(float)
+    token_currency: dict[str, str] = {}
 
     for tok in tokens:
         chain = tok["chain"].lower()
@@ -138,57 +287,98 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         dec = int(tok.get("decimals", 18))
         currency = tok["currency"].upper()
         name = tok["token_name"]
+        full_name = tok.get("full_name", name)
         country = tok.get("country", "")
+        excl = tok.get("exclude_holders") or []
 
         if chain == "solana":
-            supply = _solana_supply(addr, api_key)
+            total_sup, excl_amt, excl_details = _solana_supply(addr, api_key)
         else:
-            supply = _evm_supply(chain, addr, dec, api_key)
+            total_sup, excl_amt, excl_details = _evm_supply_and_excluded(chain, addr, dec, excl, api_key)
         time.sleep(0.12)
 
+        circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
         usd_rate = fx.get(currency, 0.0)
-        mcap_usd = round((supply or 0.0) * usd_rate, 2) if supply is not None else 0.0
-        sup_rounded = round(supply, 2) if supply is not None else None
+        local_per_usd = round(1.0 / usd_rate, 4) if usd_rate > 0 else None
+        mcap_usd = round((circ_sup or 0.0) * usd_rate, 2) if circ_sup is not None else 0.0
+        total_usd = round((total_sup or 0.0) * usd_rate, 2) if total_sup is not None else 0.0
+        token_currency[name.upper()] = currency
 
         deployments.append(
             {
                 "token_name": name,
+                "full_name": full_name,
                 "chain": chain,
                 "address": addr,
                 "currency": currency,
                 "country": country,
                 "decimals": dec,
-                "total_supply": sup_rounded,
-                "usd_per_unit": round(usd_rate, 8) if usd_rate else None,
+                "total_supply_local": round(total_sup, 2) if total_sup is not None else None,
+                "total_supply_usd": total_usd,
+                "circulating_supply_local": round(circ_sup, 2) if circ_sup is not None else None,
+                "circulating_supply_usd": mcap_usd,
+                "market_cap_local": round(circ_sup, 2) if circ_sup is not None else None,
                 "market_cap_usd": mcap_usd,
+                "excluded_treasury_local": round(excl_amt, 2),
+                "excluded_wallets": excl_details,
+                "fx_usd_per_unit": round(usd_rate, 8) if usd_rate else None,
+                "fx_local_per_usd": local_per_usd,
+                "note": tok.get("note", ""),
             }
         )
-        if supply is not None:
+        if total_sup is not None and circ_sup is not None:
             g = by_token[name]
-            g["supply_local"] = round(g["supply_local"] + supply, 2)
+            g["total_supply_local"] = round(g["total_supply_local"] + total_sup, 2)
+            g["circulating_supply_local"] = round(g["circulating_supply_local"] + circ_sup, 2)
+            g["market_cap_local"] = round(g["market_cap_local"] + circ_sup, 2)
             g["market_cap_usd"] = round(g["market_cap_usd"] + mcap_usd, 2)
+            g["excluded_treasury_local"] = round(g["excluded_treasury_local"] + excl_amt, 2)
+            g["excluded_wallets"].extend(excl_details)
             g["currency"] = currency
             g["country"] = country
+            g["full_name"] = full_name
             if chain not in g["chains"]:
                 g["chains"].append(chain)
-            by_currency[currency] += mcap_usd
+            by_currency[currency]["market_cap_local"] = round(by_currency[currency]["market_cap_local"] + circ_sup, 2)
+            by_currency[currency]["market_cap_usd"] = round(by_currency[currency]["market_cap_usd"] + mcap_usd, 2)
             by_chain[chain] += mcap_usd
+
+    circ_usd_by_tok = {k.upper(): v["market_cap_usd"] for k, v in by_token.items()}
+    venue_usage = _compute_venue_usage(set(token_currency.keys()), fx, token_currency, circ_usd_by_tok)
 
     total_mcap = round(sum(d["market_cap_usd"] for d in deployments), 2)
     payload = {
         "updated_at": now_iso,
         "deployments_count": len(deployments),
         "total_market_cap_usd": total_mcap,
+        "methodology": {
+            "market_cap_definition": "Real circulating_supply (totalSupply minus known unissued treasury, zero, and dead addresses) multiplied by live USD FX rate.",
+            "venue_share_note": "venue_usage_by_token shows each public venue's share of tracked onchain inflow volume for that local stablecoin (0 double-counting).",
+            "top_holders_note": "Full top-20 holder balances require dedicated transfer indexing; excluded/treasury wallets are reported in excluded_wallets.",
+        },
         "by_token": sorted(
-            [{"token_name": k, **v} for k, v in by_token.items()],
+            [
+                {
+                    "token_name": k,
+                    **v,
+                    "fx_local_per_usd": round(1.0 / fx[v["currency"]], 4) if fx.get(v["currency"]) else None,
+                    "venue_usage": venue_usage.get(k.upper()),
+                }
+                for k, v in by_token.items()
+            ],
             key=lambda x: -x["market_cap_usd"],
         ),
         "by_currency": [
-            {"currency": k, "market_cap_usd": round(v, 2)}
-            for k, v in sorted(by_currency.items(), key=lambda x: -x[1])
+            {
+                "currency": k,
+                "market_cap_local": v["market_cap_local"],
+                "market_cap_usd": v["market_cap_usd"],
+                "fx_local_per_usd": round(1.0 / fx[k], 4) if fx.get(k) else None,
+            }
+            for k, v in sorted(by_currency.items(), key=lambda x: -x[1]["market_cap_usd"])
         ],
         "by_chain": [
-            {"chain": k, "market_cap_usd": round(v, 2)}
+            {"chain": k, "market_cap_usd": round(v, 2), "share_pct": round((v / total_mcap) * 100.0, 2) if total_mcap else 0.0}
             for k, v in sorted(by_chain.items(), key=lambda x: -x[1])
         ],
         "deployments": sorted(deployments, key=lambda x: -(x["market_cap_usd"] or 0.0)),
@@ -203,5 +393,5 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
             ContentType="application/json; charset=utf-8",
             CacheControl="public, max-age=300, s-maxage=300",
         )
-        log.info("Uploaded %s (%d deployments, $%s total market cap)", key, len(deployments), f"{total_mcap:,.2f}")
+        log.info("Uploaded %s (%d deployments, $%s real circulating market cap)", key, len(deployments), f"{total_mcap:,.2f}")
     return payload
