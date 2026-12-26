@@ -48,6 +48,7 @@ EVM_HOSTS = {
 }
 PUBLIC_RPCS = {
     "celo": "https://forno.celo.org",
+    "arc": "https://rpc.mainnet.arc.io",
 }
 SOLANA_PUBLIC = "https://api.mainnet-beta.solana.com"
 
