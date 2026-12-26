@@ -25,7 +25,7 @@ from pathlib import Path
 import duckdb
 import requests
 
-from .r2 import get_bucket, load_env, make_s3, sync_config_from_r2
+from .r2 import get_bucket, load_env, load_state, make_s3, save_state, sync_config_from_r2
 
 log = logging.getLogger("ledger-sync.stablecoins")
 ROOT = Path(__file__).resolve().parent.parent
@@ -347,10 +347,25 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
     venue_usage = _compute_venue_usage(set(token_currency.keys()), fx, token_currency, circ_usd_by_tok)
 
     total_mcap = round(sum(d["market_cap_usd"] for d in deployments), 2)
+    today_date = now_iso[:10]
+    hist_state = load_state(s3, bucket, "stablecoins/daily_history") if s3 is not None else {}
+    hist_rows = [r for r in hist_state.get("rows", []) if r.get("date") != today_date]
+    hist_rows.append(
+        {
+            "date": today_date,
+            "total_market_cap_usd": total_mcap,
+            "by_token": {k: round(v["market_cap_usd"], 2) for k, v in by_token.items()},
+            "by_currency": {k: round(v["market_cap_usd"], 2) for k, v in by_currency.items()},
+            "by_chain": {k: round(v, 2) for k, v in by_chain.items()},
+        }
+    )
+    hist_rows.sort(key=lambda r: r["date"])
+
     payload = {
         "updated_at": now_iso,
         "deployments_count": len(deployments),
         "total_market_cap_usd": total_mcap,
+        "history": hist_rows,
         "methodology": {
             "market_cap_definition": "Real circulating_supply (totalSupply minus known unissued treasury, zero, and dead addresses) multiplied by live USD FX rate.",
             "venue_share_note": "venue_usage_by_token shows each public venue's share of tracked onchain inflow volume for that local stablecoin (0 double-counting).",
@@ -385,6 +400,7 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
     }
 
     if upload:
+        save_state(s3, bucket, "stablecoins/daily_history", {"updated_at": now_iso, "rows": hist_rows})
         key = "public/stablecoins/overview.json"
         s3.put_object(
             Bucket=bucket,
