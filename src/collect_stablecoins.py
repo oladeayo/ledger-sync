@@ -114,6 +114,23 @@ def _solana_supply(mint: str, api_key: str) -> tuple[float | None, float, list[d
     return None, 0.0, []
 
 
+def _solana_top_holders(mint: str, circ_supply: float | None, api_key: str) -> tuple[list[dict], float | None]:
+    url = f"https://solana-mainnet.g.alchemy.com/v2/{api_key}" if api_key else SOLANA_PUBLIC
+    res = _rpc(url, "getTokenLargestAccounts", [mint])
+    vals = res.get("value") if isinstance(res, dict) else None
+    if not isinstance(vals, list) or not vals:
+        return [], None
+    holders: list[dict] = []
+    for item in vals[:20]:
+        amt = float(item.get("uiAmountString") or item.get("uiAmount") or 0.0)
+        if amt <= 0:
+            continue
+        pct = round((amt / circ_supply) * 100.0, 2) if (circ_supply and circ_supply > 0) else None
+        holders.append({"address": item.get("address", ""), "balance_local": round(amt, 2), "share_pct": pct})
+    top5_pct = round(sum(h["share_pct"] or 0.0 for h in holders[:5]), 2) if (circ_supply and circ_supply > 0 and holders) else None
+    return holders, top5_pct
+
+
 def _load_latest_fx(s3, bucket: str) -> dict[str, float]:
     rates: dict[str, float] = {}
     try:
@@ -292,8 +309,11 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         country = tok.get("country", "")
         excl = tok.get("exclude_holders") or []
 
+        top_holders: list[dict] = []
+        top5_pct: float | None = None
         if chain == "solana":
             total_sup, excl_amt, excl_details = _solana_supply(addr, api_key)
+            top_holders, top5_pct = _solana_top_holders(addr, total_sup, api_key)
         else:
             total_sup, excl_amt, excl_details = _evm_supply_and_excluded(chain, addr, dec, excl, api_key)
         time.sleep(0.12)
@@ -322,6 +342,8 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
                 "market_cap_usd": mcap_usd,
                 "excluded_treasury_local": round(excl_amt, 2),
                 "excluded_wallets": excl_details,
+                "top_holders": top_holders,
+                "top5_concentration_pct": top5_pct,
                 "fx_usd_per_unit": round(usd_rate, 8) if usd_rate else None,
                 "fx_local_per_usd": local_per_usd,
                 "note": tok.get("note", ""),
