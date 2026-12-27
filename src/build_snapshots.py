@@ -1000,6 +1000,77 @@ def _analyze_product(
     }
 
 
+CATEGORY_LABELS = {
+    "exchange": "Exchanges",
+    "fx_rail": "FX Rails",
+    "b2b_fx": "B2B FX",
+    "offramp_infra": "Off-ramp Infrastructure",
+    "exchange_ramp": "On/Off-ramps",
+    "cards_travel": "Cards & Travel",
+    "markets": "Prediction Markets",
+    "payments": "Payments",
+    "payroll": "Payroll",
+    "other": "Other",
+}
+
+
+def _build_segmentation(pid: str, total: dict, retail_cap_usd: float, by_chain: list[dict], by_token: list[dict], methodology: dict) -> dict:
+    inflow_u = _money(total["inflow_usd"])
+    outflow_u = _money(total["outflow_usd"])
+    gross_u = _money(total["gross_flow_usd"])
+    net_u = _money(inflow_u - outflow_u)
+    retail_u = _money(total["retail_volume_usd"])
+    inst_u = _money(max(0.0, inflow_u - retail_u))
+    tx_in = int(total["transfers_in"] or 0)
+    tx_out = int(total["transfers_out"] or 0)
+    tx_ret = int(total["retail_transfers"] or 0)
+    tx_inst = max(0, tx_in - tx_ret)
+
+    flow_scope = methodology.get("flow_scope", "inflow_only")
+    lifecycle_status = methodology.get("lifecycle_status", "transfer_level")
+    lifecycle_note = methodology.get("lifecycle_note")
+    if not lifecycle_note:
+        if flow_scope == "one_leg_swap":
+            lifecycle_status = "fee_derived_one_leg_swap"
+            lifecycle_note = "Derived 1x swap volume segmented by chain, token, and ticket size."
+        elif flow_scope == "inflow_and_outflow":
+            lifecycle_status = "deposit_and_withdrawal_split"
+            lifecycle_note = "Deposits (inflow) and withdrawals (outflow) tracked separately; never sum gross."
+        else:
+            lifecycle_note = "Gross onchain inflow vs outflow and retail vs institutional segmentation."
+
+    return {
+        "lifecycle_status": lifecycle_status,
+        "lifecycle_note": lifecycle_note,
+        "flow_split": {
+            "inflow_usd": inflow_u,
+            "outflow_usd": outflow_u,
+            "net_flow_usd": net_u,
+            "gross_flow_usd": gross_u,
+            "transfers_in": tx_in,
+            "transfers_out": tx_out,
+            "outflow_to_inflow_ratio": round(outflow_u / inflow_u, 4) if inflow_u > 0 else None,
+        },
+        "tier_split": {
+            "retail_cap_usd": retail_cap_usd,
+            "retail_usd": retail_u,
+            "retail_transfers": tx_ret,
+            "retail_share_pct": _pct(retail_u, inflow_u),
+            "institutional_usd": inst_u,
+            "institutional_transfers": tx_inst,
+            "institutional_share_pct": _pct(inst_u, inflow_u),
+        },
+        "chain_split": [
+            {"chain": c["chain"], "volume_usd": c["volume_usd"], "share_pct": c["share_pct"]}
+            for c in by_chain
+        ],
+        "token_split": [
+            {"token": tok["token"], "volume_usd": tok["volume_usd"], "share_pct": tok["share_pct"]}
+            for tok in by_token[:8]
+        ],
+    }
+
+
 def _upload_json(s3, bucket: str, key: str, payload: dict, is_public: bool) -> None:
     cache_ctrl = "public, max-age=300, s-maxage=300" if is_public else "private, no-store"
     s3.put_object(
@@ -1086,9 +1157,18 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             "id": pid,
             "name": pmeta["name"],
             "category": pmeta["category"],
+            "category_label": CATEGORY_LABELS.get(pmeta["category"], pmeta["category"].replace("_", " ").title()),
             "visibility": visibility,
             "updated_at": now_iso,
             "methodology": pmeta.get("methodology") or {},
+            "segmentation": _build_segmentation(
+                pid=pid,
+                total=data["totals"],
+                retail_cap_usd=pmeta.get("retail_cap_usd", 5000.0),
+                by_chain=data["chains"],
+                by_token=data["tokens"],
+                methodology=pmeta.get("methodology") or {},
+            ),
             **data,
         }
         out_path = OUT / visibility / "products" / f"{pid}.json"
@@ -1105,6 +1185,7 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
                     "id": pid,
                     "name": payload["name"],
                     "category": pmeta["category"],
+                    "category_label": CATEGORY_LABELS.get(pmeta["category"], pmeta["category"].replace("_", " ").title()),
                     "volume_usd": data["totals"]["volume_usd"],
                     "retail_volume_usd": data["totals"]["retail_volume_usd"],
                     "volume_7d_usd": data["totals"]["volume_7d_usd"],
@@ -1131,13 +1212,63 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
         )
 
     public_summaries.sort(key=lambda x: -x["volume_usd"])
+    total_all_vol = sum(p["volume_usd"] for p in public_summaries)
+
+    cat_map: dict[str, dict] = {}
+    for p in public_summaries:
+        ck = p["category"]
+        if ck not in cat_map:
+            cat_map[ck] = {
+                "category": ck,
+                "label": CATEGORY_LABELS.get(ck, ck.replace("_", " ").title()),
+                "products_count": 0,
+                "volume_usd": 0.0,
+                "retail_volume_usd": 0.0,
+                "volume_7d_usd": 0.0,
+                "volume_30d_usd": 0.0,
+                "transfers": 0,
+                "products": [],
+            }
+        g = cat_map[ck]
+        g["products_count"] += 1
+        g["volume_usd"] += p["volume_usd"]
+        g["retail_volume_usd"] += p["retail_volume_usd"]
+        g["volume_7d_usd"] += p["volume_7d_usd"]
+        g["volume_30d_usd"] += p["volume_30d_usd"]
+        g["transfers"] += p["transfers"]
+        g["products"].append(p["id"])
+
+    categories = []
+    for g in cat_map.values():
+        g["volume_usd"] = _money(g["volume_usd"])
+        g["retail_volume_usd"] = _money(g["retail_volume_usd"])
+        g["volume_7d_usd"] = _money(g["volume_7d_usd"])
+        g["volume_30d_usd"] = _money(g["volume_30d_usd"])
+        g["share_of_total_pct"] = _pct(g["volume_usd"], total_all_vol)
+        categories.append(g)
+    categories.sort(key=lambda x: -x["volume_usd"])
+
+    categories_payload = {
+        "updated_at": now_iso,
+        "categories_count": len(categories),
+        "total_volume_usd": _money(total_all_vol),
+        "categories": categories,
+    }
+    (OUT / "public" / "categories.json").write_text(
+        json.dumps(categories_payload, separators=(",", ":")), encoding="utf-8"
+    )
+    if upload and s3:
+        _upload_json(s3, bucket, "public/categories.json", categories_payload, is_public=True)
+
     overview = {
         "updated_at": now_iso,
         "products_count": len(public_summaries),
-        "total_volume_usd": _money(sum(p["volume_usd"] for p in public_summaries)),
+        "categories_count": len(categories),
+        "total_volume_usd": _money(total_all_vol),
         "total_retail_volume_usd": _money(sum(p["retail_volume_usd"] for p in public_summaries)),
         "total_volume_7d_usd": _money(sum(p["volume_7d_usd"] for p in public_summaries)),
         "total_volume_30d_usd": _money(sum(p["volume_30d_usd"] for p in public_summaries)),
+        "categories": categories,
         "products": public_summaries,
     }
     (OUT / "public" / "overview.json").write_text(
@@ -1146,4 +1277,4 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     if upload and s3:
         _upload_json(s3, bucket, "public/overview.json", overview, is_public=True)
 
-    log.info("Done: %d public, %d private snapshots.", len(public_summaries), private_count)
+    log.info("Done: %d public (%d categories), %d private snapshots.", len(public_summaries), len(categories), private_count)
