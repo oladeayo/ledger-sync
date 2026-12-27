@@ -947,6 +947,18 @@ def _analyze_product(
     inflow = _money(total["inflow_usd"])
     outflow = _money(total["outflow_usd"])
 
+    # Track external counterparty sets for anonymized cross-app overlap matrix
+    cp_rows = _query(
+        con,
+        """
+        SELECT DISTINCT lower(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END) AS cp
+        FROM _ext
+        WHERE coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '') <> ''
+          AND amount_usd > 0.01
+        """,
+    )
+    counterparty_set = {r["cp"] for r in cp_rows if r.get("cp")}
+
     return {
         "totals": {
             "transfers": total["transfers"],
@@ -997,6 +1009,7 @@ def _analyze_product(
         "insights": insights,
         "monthly": monthly,
         "daily": daily,
+        "_counterparty_set": counterparty_set,
     }
 
 
@@ -1130,6 +1143,8 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     public_summaries = []
     private_count = 0
+    public_cp_sets: dict[str, set[str]] = {}
+    revenue_rows: list[dict] = []
 
     (OUT / "public" / "products").mkdir(parents=True, exist_ok=True)
     (OUT / "private" / "products").mkdir(parents=True, exist_ok=True)
@@ -1150,8 +1165,43 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
         if not data:
             log.info("[%s] skipped (no external transfers > 0)", pid)
             continue
+        cp_set = data.pop("_counterparty_set", set())
         visibility = pmeta["visibility"]
         is_pub = visibility == "public"
+
+        # Compute documented fee/revenue estimate (only when fee_bps is configured!)
+        fee_bps_cfg = None
+        net_bps_cfg = None
+        for _, scfg in projects_cfg.items():
+            if scfg.get("project_id") == pid:
+                if scfg.get("fee_bps") is not None:
+                    fee_bps_cfg = float(scfg["fee_bps"])
+                if scfg.get("network_fee_bps"):
+                    net_bps_cfg = {k: float(v) for k, v in scfg["network_fee_bps"].items()}
+        est_fee_usd = None
+        fee_basis = "not_disclosed"
+        if net_bps_cfg:
+            est_fee_usd = _money(
+                sum(c["volume_usd"] * (net_bps_cfg.get(c["chain"], fee_bps_cfg or 0.0) / 10000.0) for c in data["chains"])
+            )
+            fee_basis = "documented_network_fee_bps"
+        elif fee_bps_cfg is not None:
+            est_fee_usd = _money(data["totals"]["volume_usd"] * (fee_bps_cfg / 10000.0))
+            fee_basis = "documented_fee_bps"
+
+        if is_pub:
+            public_cp_sets[pid] = cp_set
+            revenue_rows.append(
+                {
+                    "id": pid,
+                    "name": pmeta["name"],
+                    "category": pmeta["category"],
+                    "volume_usd": data["totals"]["volume_usd"],
+                    "estimated_fee_usd": est_fee_usd,
+                    "effective_bps": round((est_fee_usd / data["totals"]["volume_usd"]) * 10000.0, 2) if (est_fee_usd is not None and data["totals"]["volume_usd"] > 0) else None,
+                    "fee_basis": fee_basis,
+                }
+            )
 
         payload = {
             "id": pid,
@@ -1277,4 +1327,70 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
     if upload and s3:
         _upload_json(s3, bucket, "public/overview.json", overview, is_public=True)
 
-    log.info("Done: %d public (%d categories), %d private snapshots.", len(public_summaries), len(categories), private_count)
+    # Anonymized Cross-App Wallet Overlap Matrix (counts & percentages only; zero addresses!)
+    pub_ids = sorted(public_cp_sets.keys())
+    overlap_pairs = []
+    wallet_summary = []
+    all_seen_once: dict[str, int] = defaultdict(int)
+    for pid, s in public_cp_sets.items():
+        for cp in s:
+            all_seen_once[cp] += 1
+
+    for pid in pub_ids:
+        s = public_cp_sets[pid]
+        multi = sum(1 for cp in s if all_seen_once[cp] >= 2)
+        wallet_summary.append(
+            {
+                "id": pid,
+                "unique_wallets": len(s),
+                "multi_app_wallets": multi,
+                "multi_app_rate_pct": _pct(multi, len(s)),
+            }
+        )
+    for i in range(len(pub_ids)):
+        for j in range(i + 1, len(pub_ids)):
+            a, b = pub_ids[i], pub_ids[j]
+            sa, sb = public_cp_sets[a], public_cp_sets[b]
+            shared = len(sa & sb)
+            if shared == 0:
+                continue
+            overlap_pairs.append(
+                {
+                    "venue_a": a,
+                    "venue_b": b,
+                    "shared_wallets": shared,
+                    "pct_of_a": _pct(shared, len(sa)),
+                    "pct_of_b": _pct(shared, len(sb)),
+                }
+            )
+    overlap_pairs.sort(key=lambda x: -x["shared_wallets"])
+    overlap_payload = {
+        "updated_at": now_iso,
+        "venues_count": len(pub_ids),
+        "unique_wallets_across_venues": len(all_seen_once),
+        "multi_app_wallets_total": sum(1 for c in all_seen_once.values() if c >= 2),
+        "note": "Anonymized aggregate overlap across public venues (dust <= $0.01 excluded). No individual wallet addresses exposed.",
+        "venues": sorted(wallet_summary, key=lambda x: -x["unique_wallets"]),
+        "pairs": overlap_pairs,
+    }
+    (OUT / "public" / "overlap.json").write_text(
+        json.dumps(overlap_payload, separators=(",", ":")), encoding="utf-8"
+    )
+    if upload and s3:
+        _upload_json(s3, bucket, "public/overlap.json", overlap_payload, is_public=True)
+
+    # Documented Protocol Revenue / Fee Estimates
+    revenue_rows.sort(key=lambda x: -(x["estimated_fee_usd"] if x["estimated_fee_usd"] is not None else -1.0))
+    revenue_payload = {
+        "updated_at": now_iso,
+        "total_estimated_fee_usd": _money(sum(r["estimated_fee_usd"] for r in revenue_rows if r["estimated_fee_usd"] is not None)),
+        "note": "Estimated fees are computed strictly for venues with documented fee_bps in configuration; others are marked not_disclosed.",
+        "venues": revenue_rows,
+    }
+    (OUT / "public" / "revenue.json").write_text(
+        json.dumps(revenue_payload, separators=(",", ":")), encoding="utf-8"
+    )
+    if upload and s3:
+        _upload_json(s3, bucket, "public/revenue.json", revenue_payload, is_public=True)
+
+    log.info("Done: %d public (%d categories, %d overlap pairs), %d private snapshots.", len(public_summaries), len(categories), len(overlap_pairs), private_count)
