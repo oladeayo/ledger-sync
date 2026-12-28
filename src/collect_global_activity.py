@@ -1,13 +1,12 @@
 """Blind incremental daily + resumable historical backfill collector for EVM ERC-20 Transfer activity.
 
-Reads token/chain config from R2 (config/global_stablecoins.json) — zero hardcoded
-token names, contract addresses, or keys live in this repository.
+Uses Alchemy's `alchemy_getAssetTransfers` (no 10-block eth_getLogs free-tier cap!)
+with automatic pagination across any block range. Reads token/chain config from R2
+(config/global_stablecoins.json + config/stablecoins.json) — zero hardcoded token
+names, addresses, or keys live in this repository.
 
 Usage:
-    # Daily incremental update (last_block -> latest per chain)
     python -m src.collect_global_activity --mode daily
-
-    # Resumable monthly backfill (safe chunk splitting + checkpoints to R2)
     python -m src.collect_global_activity --mode backfill --months 12 --chains base,polygon,arbitrum,avalanche,optimism,celo,gnosis,bnb
 """
 
@@ -29,9 +28,9 @@ from .r2 import get_bucket, load_env, make_s3
 log = logging.getLogger("ledger-sync.global-activity")
 
 ZERO_ADDR = "0x0000000000000000000000000000000000000000"
-TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 CONFIG_KEY = "config/global_stablecoins.json"
+AFRICA_CONFIG_KEY = "config/stablecoins.json"
 OUT_KEY = "public/global-stablecoins/activity_history.json"
 CURSOR_KEY = "private/state/global_activity_cursor.json"
 RAW_ROWS_KEY = "private/state/global_activity_rows.json"
@@ -81,18 +80,14 @@ def _rpc(url: str, method: str, params: list, retries: int = 3):
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, data=body, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=25) as r:
+            with urllib.request.urlopen(req, timeout=30) as r:
                 resp = json.loads(r.read().decode("utf-8"))
             if "error" in resp:
                 raise RuntimeError(str(resp["error"]))
             return resp.get("result")
         except Exception as e:
             last_err = e
-            msg = str(e).lower()
-            # Do not spin retries on log-limit / block-range errors; caller splits range.
-            if any(k in msg for k in ("more than 10000", "limit exceeded", "range", "too large", "block range", "query returned")):
-                raise
-            time.sleep(0.6 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
     raise last_err if last_err else RuntimeError("RPC failed")
 
 
@@ -110,7 +105,6 @@ def _find_block_at_ts(url: str, target_ts: int, latest: int) -> int:
     latest_ts = _get_block_ts(url, latest)
     if target_ts >= latest_ts:
         return latest
-    # Quick lower bound probe
     while lo < hi:
         mid = (lo + hi) // 2
         ts = _get_block_ts(url, mid)
@@ -123,68 +117,60 @@ def _find_block_at_ts(url: str, target_ts: int, latest: int) -> int:
     return lo
 
 
-def _fetch_logs_adaptive(url: str, address: str, start_block: int, end_block: int, max_span: int = 50_000) -> list[dict]:
-    """Fetch ERC-20 Transfer logs for a single contract with automatic range splitting."""
+def _fetch_contract_transfers(
+    url: str,
+    address: str,
+    start_block: int,
+    end_block: int,
+    max_pages: int = 60,
+) -> list[dict]:
+    """Fetch ERC-20 transfers via alchemy_getAssetTransfers (works on Free Tier!)."""
     if start_block > end_block:
         return []
     out: list[dict] = []
-    cur = start_block
-    span = min(max_span, end_block - cur + 1)
-
-    while cur <= end_block:
-        to_b = min(end_block, cur + span - 1)
-        flt = {
-            "address": address,
-            "fromBlock": hex(cur),
-            "toBlock": hex(to_b),
-            "topics": [TRANSFER_TOPIC],
+    page_key: str | None = None
+    for _ in range(max_pages):
+        params: dict = {
+            "fromBlock": hex(start_block),
+            "toBlock": hex(end_block),
+            "contractAddresses": [address],
+            "category": ["erc20"],
+            "withMetadata": False,
+            "excludeZeroValue": True,
+            "maxCount": "0x3e8",  # 1000 per page
         }
-        try:
-            logs = _rpc(url, "eth_getLogs", [flt], retries=2) or []
-            out.extend(logs)
-            cur = to_b + 1
-            # Slowly relax span back up after clean hits
-            if span < max_span:
-                span = min(max_span, int(span * 1.5))
-        except Exception as e:
-            msg = str(e).lower()
-            if span <= 100:
-                log.warning("Skipping tiny failing range %s %s-%s: %s", address, cur, to_b, e)
-                cur = to_b + 1
-                continue
-            if any(k in msg for k in ("10000", "limit", "range", "too large", "query returned", "timeout", "504", "400")):
-                span = max(100, span // 4)
-            else:
-                span = max(100, span // 2)
+        if page_key:
+            params["pageKey"] = page_key
+        res = _rpc(url, "alchemy_getAssetTransfers", [params], retries=3)
+        if not res:
+            break
+        batch = res.get("transfers") or []
+        out.extend(batch)
+        page_key = res.get("pageKey")
+        if not page_key or not batch:
+            break
     return out
 
 
-def _decode_transfer_stats(logs: list[dict], decimals: int) -> dict:
+def _decode_asset_transfer_stats(transfers_list: list[dict]) -> dict:
     transfers = 0
     senders: set[str] = set()
     receivers: set[str] = set()
     t_loc = 0.0
     m_loc = 0.0
     b_loc = 0.0
-    scale = float(10 ** decimals)
 
-    for lg in logs:
-        if lg.get("removed"):
-            continue
-        topics = lg.get("topics") or []
-        if len(topics) < 3:
-            continue
-        frm = "0x" + topics[1][-40:].lower()
-        to = "0x" + topics[2][-40:].lower()
-        data_hex = lg.get("data") or "0x0"
+    for tx in transfers_list:
+        frm = (tx.get("from") or "").lower()
+        to = (tx.get("to") or "").lower()
         try:
-            val = int(data_hex, 16) / scale if len(data_hex) > 2 else 0.0
+            val = float(tx.get("value") or 0.0)
         except Exception:
             val = 0.0
         transfers += 1
-        if frm != ZERO_ADDR:
+        if frm and frm != ZERO_ADDR:
             senders.add(frm)
-        if to != ZERO_ADDR:
+        if to and to != ZERO_ADDR:
             receivers.add(to)
         if frm == ZERO_ADDR:
             m_loc += val
@@ -199,7 +185,7 @@ def _decode_transfer_stats(logs: list[dict], decimals: int) -> dict:
         "active_receivers": len(receivers),
         "transfer_vol_local": t_loc,
         "mint_vol_local": m_loc,
-        "burn_vol_usd_local": b_loc,
+        "burn_vol_local": b_loc,
     }
 
 
@@ -237,7 +223,6 @@ def _r2_put_json(s3, bucket: str, key: str, data) -> None:
 
 
 def _rebuild_and_publish(s3, bucket: str, rows_map: dict[str, dict]) -> dict:
-    """Aggregate canonical rows (key = month|chain|token) and publish activity_history.json."""
     rows = list(rows_map.values())
     by_month_map = defaultdict(lambda: {
         "transfers": 0, "active_senders": 0, "active_receivers": 0,
@@ -362,13 +347,42 @@ def _recent_months(n: int) -> list[str]:
     now = datetime.now(timezone.utc)
     y, m = now.year, now.month
     out = []
-    # Walk backwards from previous completed month
     for _ in range(n):
         m -= 1
         if m == 0:
             m = 12
             y -= 1
         out.append(f"{y:04d}-{m:02d}")
+    return out
+
+
+def _load_all_evm_configs(s3, bucket: str) -> list[dict]:
+    """Merge global + Africa EVM deployments (deduplicated by chain+address)."""
+    g = _r2_get_json(s3, bucket, CONFIG_KEY, [])
+    af = _r2_get_json(s3, bucket, AFRICA_CONFIG_KEY, [])
+    if isinstance(af, dict):
+        af_items = af.get("tokens") or af.get("deployments") or []
+    else:
+        af_items = af if isinstance(af, list) else []
+
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for item in (g + af_items):
+        if not isinstance(item, dict):
+            continue
+        ch = _norm_chain(item.get("chain", ""))
+        addr = (item.get("address") or "").lower()
+        if not addr.startswith("0x") or ch not in ALCHEMY_SUBDOMAIN:
+            continue
+        if (ch, addr) in seen:
+            continue
+        seen.add((ch, addr))
+        out.append({
+            "token_name": item.get("token_name") or item.get("symbol") or "",
+            "currency": (item.get("currency") or item.get("fiat_symbol") or "").upper(),
+            "chain": ch,
+            "address": addr,
+        })
     return out
 
 
@@ -386,18 +400,13 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
     bucket = get_bucket(env)
     s3 = make_s3(env)
 
-    cfg = _r2_get_json(s3, bucket, CONFIG_KEY, [])
+    cfg = _load_all_evm_configs(s3, bucket)
     if not cfg:
-        raise RuntimeError(f"Empty {CONFIG_KEY}")
+        raise RuntimeError("No EVM contracts loaded from R2")
 
-    # Group contracts by normalized chain
     by_chain_cfg: dict[str, list[dict]] = defaultdict(list)
     for item in cfg:
-        ch = _norm_chain(item.get("chain", ""))
-        addr = (item.get("address") or "").lower()
-        if not addr.startswith("0x") or ch not in ALCHEMY_SUBDOMAIN:
-            continue
-        by_chain_cfg[ch].append(item)
+        by_chain_cfg[item["chain"]].append(item)
 
     if chains_filter:
         allow = {_norm_chain(c) for c in chains_filter}
@@ -424,24 +433,20 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
             if start_b >= latest:
                 log.info("[%s] already synced to %d", ch, latest)
                 continue
-            # Cap single daily window to keep CU bounded
-            if latest - start_b > 250_000:
-                start_b = latest - 250_000
 
             log.info("[%s] daily scan %d -> %d (%d contracts)", ch, start_b, latest, len(items))
             for item in items:
-                addr = item["address"].lower()
-                dec = int(item.get("decimals", 18))
+                addr = item["address"]
                 tok = item["token_name"]
-                cur = item["currency"].upper()
+                cur = item["currency"]
                 try:
-                    logs = _fetch_logs_adaptive(url, addr, start_b, latest)
+                    txs = _fetch_contract_transfers(url, addr, start_b, latest, max_pages=25)
                 except Exception as e:
                     log.warning("  [%s/%s] failed: %s", ch, tok, e)
                     continue
-                if not logs:
+                if not txs:
                     continue
-                st = _decode_transfer_stats(logs, dec)
+                st = _decode_asset_transfer_stats(txs)
                 if st["transfers"] == 0:
                     continue
                 rk = f"{cur_month}|{ch}|{tok}"
@@ -452,7 +457,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                 })
                 t_usd = _to_usd(st["transfer_vol_local"], cur, fx)
                 m_usd = _to_usd(st["mint_vol_local"], cur, fx)
-                b_usd = _to_usd(st["burn_vol_usd_local"], cur, fx)
+                b_usd = _to_usd(st["burn_vol_local"], cur, fx)
                 prev["transfers"] = int(prev["transfers"]) + st["transfers"]
                 prev["active_senders"] = max(int(prev["active_senders"]), st["active_senders"])
                 prev["active_receivers"] = max(int(prev["active_receivers"]), st["active_receivers"])
@@ -468,7 +473,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
         log.info("DAILY DONE -> $%,.2f total transfer vol across %d chains", payload["totals"]["total_transfer_vol_usd"], len(payload["chains_covered"]))
         return
 
-    # === HISTORICAL BACKFILL MODE ===
+    # === HISTORICAL BACKFILL MODE (alchemy_getAssetTransfers) ===
     target_months = _recent_months(months)
     log.info("BACKFILL: %d months (%s -> %s) across %s", months, target_months[-1], target_months[0], sorted(by_chain_cfg.keys()))
 
@@ -503,24 +508,23 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
             log.info("[%s %s] blocks %d -> %d (%d contracts)", ch, ym, b0, b1, len(items))
             hits = 0
             for item in items:
-                addr = item["address"].lower()
-                dec = int(item.get("decimals", 18))
+                addr = item["address"]
                 tok = item["token_name"]
-                cur = item["currency"].upper()
+                cur = item["currency"]
                 try:
-                    logs = _fetch_logs_adaptive(url, addr, b0, b1)
+                    txs = _fetch_contract_transfers(url, addr, b0, b1, max_pages=40)
                 except Exception as e:
                     log.warning("  [%s %s %s] skipped: %s", ch, ym, tok, e)
                     continue
-                if not logs:
+                if not txs:
                     continue
-                st = _decode_transfer_stats(logs, dec)
+                st = _decode_asset_transfer_stats(txs)
                 if st["transfers"] == 0:
                     continue
                 hits += 1
                 t_usd = _to_usd(st["transfer_vol_local"], cur, fx)
                 m_usd = _to_usd(st["mint_vol_local"], cur, fx)
-                b_usd = _to_usd(st["burn_vol_usd_local"], cur, fx)
+                b_usd = _to_usd(st["burn_vol_local"], cur, fx)
                 rows_map[f"{ym}|{ch}|{tok}"] = {
                     "month": ym,
                     "chain": ch,
