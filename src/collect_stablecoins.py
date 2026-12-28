@@ -538,11 +538,34 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
     )
     hist_rows.sort(key=lambda r: r["date"])
 
+    # Compute 30D net issuance summary from daily market-cap history (0 extra RPC calls)
+    issuance_summary: list[dict] = []
+    if len(hist_rows) >= 2:
+        prev_row = hist_rows[max(0, len(hist_rows) - 31)]
+        curr_row = hist_rows[-1]
+        for tok_name in sorted(by_token.keys()):
+            prev_usd = float((prev_row.get("by_token") or {}).get(tok_name, 0.0))
+            curr_usd = float((curr_row.get("by_token") or {}).get(tok_name, 0.0))
+            delta_usd = round(curr_usd - prev_usd, 2)
+            delta_pct = round((delta_usd / prev_usd) * 100.0, 2) if prev_usd > 0 else None
+            issuance_summary.append(
+                {
+                    "token_name": tok_name,
+                    "baseline_date": prev_row.get("date"),
+                    "current_usd": round(curr_usd, 2),
+                    "baseline_usd": round(prev_usd, 2),
+                    "net_change_usd": delta_usd,
+                    "net_change_pct": delta_pct,
+                }
+            )
+        issuance_summary.sort(key=lambda x: -abs(x["net_change_usd"]))
+
     payload = {
         "updated_at": now_iso,
         "deployments_count": len(deployments),
         "total_market_cap_usd": total_mcap,
         "history": hist_rows,
+        "issuance_summary": issuance_summary,
         "methodology": {
             "market_cap_definition": "Real circulating_supply (totalSupply minus known unissued treasury, zero, and dead addresses) multiplied by live USD FX rate.",
             "venue_share_note": "venue_usage_by_token shows each public venue's share of tracked onchain inflow volume for that local stablecoin (0 double-counting).",
