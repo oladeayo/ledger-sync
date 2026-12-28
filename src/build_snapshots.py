@@ -1005,6 +1005,50 @@ def _analyze_product(
     )
     counterparty_set = {r["cp"] for r in cp_rows if r.get("cp")}
 
+    # Pure-onchain round-trip / refund / self-fill detection (same wallet + same token returning from contract)
+    rt_rows = _query(
+        con,
+        """
+        WITH in_w AS (
+            SELECT lower(from_owner) AS wallet, upper(token) AS token, count(*)::BIGINT AS in_txs, coalesce(sum(amount_usd), 0) AS in_usd
+            FROM _ext
+            WHERE direction = 'in' AND coalesce(from_owner, '') <> '' AND amount_usd > 0.01
+            GROUP BY 1, 2
+        ),
+        out_w AS (
+            SELECT lower(to_owner) AS wallet, upper(token) AS token, count(*)::BIGINT AS out_txs, coalesce(sum(amount_usd), 0) AS out_usd
+            FROM _ext
+            WHERE direction = 'out' AND coalesce(to_owner, '') <> '' AND amount_usd > 0.01
+            GROUP BY 1, 2
+        )
+        SELECT
+            count(DISTINCT i.wallet)::BIGINT AS round_trip_wallets,
+            coalesce(sum(least(i.in_usd, o.out_usd)), 0) AS round_trip_usd,
+            coalesce(sum(least(i.in_txs, o.out_txs)), 0)::BIGINT AS round_trip_txs
+        FROM in_w i
+        JOIN out_w o ON i.wallet = o.wallet AND i.token = o.token
+        """,
+    )
+    rt = rt_rows[0] if rt_rows else {}
+    rt_usd = _money(min(float(rt.get("round_trip_usd") or 0.0), inflow))
+    rt_wallets = int(rt.get("round_trip_wallets") or 0)
+    rt_txs = int(rt.get("round_trip_txs") or 0)
+    tx_out_total = int(total["transfers_out"] or 0)
+    settlement_stats = {
+        "placed_usd": inflow,
+        "round_trip_usd": rt_usd if tx_out_total > 0 else 0.0,
+        "round_trip_share_pct": _pct(rt_usd, inflow) if tx_out_total > 0 else 0.0,
+        "round_trip_wallets": rt_wallets if tx_out_total > 0 else 0,
+        "round_trip_txs": rt_txs if tx_out_total > 0 else 0,
+        "net_settled_usd": _money(max(0.0, inflow - rt_usd)) if tx_out_total > 0 else inflow,
+        "method": "fee_derived_one_leg_swap" if tx_out_total == 0 else "onchain_same_wallet_token_round_trip",
+        "note": (
+            "1x settled swap volume derived from official fee inflows; zero outbound refund leg."
+            if tx_out_total == 0
+            else "Pure-onchain estimate subtracting same-wallet, same-token round-trips (refunds / self-fills) returned from monitored contracts."
+        ),
+    }
+
     return {
         "totals": {
             "transfers": total["transfers"],
@@ -1053,6 +1097,7 @@ def _analyze_product(
         "wallets": wallets,
         "recent_txs": recent_txs,
         "insights": insights,
+        "settlement_stats": settlement_stats,
         "monthly": monthly,
         "daily": daily,
         "_counterparty_set": counterparty_set,
