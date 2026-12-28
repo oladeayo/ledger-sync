@@ -80,11 +80,25 @@ def _evm_url(chain: str, api_key: str) -> str | None:
 
 
 def _evm_supply_and_excluded(chain: str, contract: str, decimals: int, exclude_holders: list[str], api_key: str) -> tuple[float | None, float, list[dict]]:
-    url = _evm_url(chain, api_key)
-    if not url:
+    urls = []
+    primary = _evm_url(chain, api_key)
+    if primary:
+        urls.append(primary)
+    pub = PUBLIC_RPCS.get(chain)
+    if pub and pub not in urls:
+        urls.append(pub)
+    if not urls:
         return None, 0.0, []
-    res = _rpc(url, "eth_call", [{"to": contract, "data": "0x18160ddd"}, "latest"])
-    if not (isinstance(res, str) and res.startswith("0x") and len(res) > 2):
+
+    url = None
+    res = None
+    for candidate in urls:
+        attempt = _rpc(candidate, "eth_call", [{"to": contract, "data": "0x18160ddd"}, "latest"])
+        if isinstance(attempt, str) and attempt.startswith("0x") and len(attempt) > 2:
+            url = candidate
+            res = attempt
+            break
+    if not url or not res:
         return None, 0.0, []
     total_supply = int(res, 16) / (10 ** decimals)
 
