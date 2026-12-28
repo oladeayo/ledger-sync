@@ -19,9 +19,14 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: global-activity
+  cancel-in-progress: false
+
 jobs:
   global-activity:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
       CI: "true"
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

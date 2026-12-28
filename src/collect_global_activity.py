@@ -470,7 +470,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
             cursor[ch] = latest + 1
             _r2_put_json(s3, bucket, CURSOR_KEY, cursor)
         payload = _rebuild_and_publish(s3, bucket, rows_map)
-        log.info("DAILY DONE -> $%,.2f total transfer vol across %d chains", payload["totals"]["total_transfer_vol_usd"], len(payload["chains_covered"]))
+        log.info("DAILY DONE -> $%.2f total transfer vol across %d chains", payload["totals"]["total_transfer_vol_usd"], len(payload["chains_covered"]))
         return
 
     # === HISTORICAL BACKFILL MODE (alchemy_getAssetTransfers) ===
@@ -541,7 +541,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
             done_bf[bf_key] = True
             _r2_put_json(s3, bucket, BACKFILL_KEY, done_bf)
             payload = _rebuild_and_publish(s3, bucket, rows_map)
-            log.info("[%s %s] CHECKPOINT SAVED (%d active tokens | global vol=$%,.2f)", ch, ym, hits, payload["totals"]["total_transfer_vol_usd"])
+            log.info("[%s %s] CHECKPOINT SAVED (%d active tokens | global vol=$%.2f)", ch, ym, hits, payload["totals"]["total_transfer_vol_usd"])
 
 
 def main() -> None:
