@@ -386,7 +386,7 @@ def _load_all_evm_configs(s3, bucket: str) -> list[dict]:
     return out
 
 
-def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0) -> None:
+def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0, max_chunks: int = 0) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
     env_path = Path(r"c:\Users\User\Desktop\Africa Chain Index\pipeline\.env")
     if env_path.exists():
@@ -475,9 +475,13 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
 
     # === HISTORICAL BACKFILL MODE (alchemy_getAssetTransfers) ===
     target_months = _recent_months(months)
-    log.info("BACKFILL: %d months (%s -> %s) across %s", months, target_months[-1], target_months[0], sorted(by_chain_cfg.keys()))
+    log.info("BACKFILL: %d months (%s -> %s) across %s (max_chunks=%s)", months, target_months[-1], target_months[0], sorted(by_chain_cfg.keys()), max_chunks or "all")
+    chunks_done = 0
 
     for ch, items in sorted(by_chain_cfg.items()):
+        if max_chunks > 0 and chunks_done >= max_chunks:
+            log.info("Reached max_chunks=%d — stopping cleanly for next scheduled run", max_chunks)
+            return
         url = _rpc_url(ch, api_key)
         if not url:
             continue
@@ -490,9 +494,11 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
             continue
 
         for ym in target_months:
+            if max_chunks > 0 and chunks_done >= max_chunks:
+                log.info("Reached max_chunks=%d — stopping cleanly for next scheduled run", max_chunks)
+                return
             bf_key = f"{ch}|{ym}"
             if done_bf.get(bf_key):
-                log.info("[%s %s] already backfilled — skipping", ch, ym)
                 continue
             t0, t1 = _month_bounds(ym)
             try:
@@ -539,9 +545,10 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                     "net_mint_usd": round(m_usd - b_usd, 2),
                 }
             done_bf[bf_key] = True
+            chunks_done += 1
             _r2_put_json(s3, bucket, BACKFILL_KEY, done_bf)
             payload = _rebuild_and_publish(s3, bucket, rows_map)
-            log.info("[%s %s] CHECKPOINT SAVED (%d active tokens | global vol=$%.2f)", ch, ym, hits, payload["totals"]["total_transfer_vol_usd"])
+            log.info("[%s %s] CHECKPOINT SAVED (%d active tokens | global vol=$%.2f | chunk %d)", ch, ym, hits, payload["totals"]["total_transfer_vol_usd"], chunks_done)
 
 
 def main() -> None:
@@ -550,9 +557,10 @@ def main() -> None:
     p.add_argument("--months", type=int, default=12)
     p.add_argument("--chains", type=str, default="")
     p.add_argument("--max-tokens-per-chain", type=int, default=0)
+    p.add_argument("--max-chunks", type=int, default=0)
     args = p.parse_args()
     cf = [x.strip() for x in args.chains.split(",") if x.strip()] if args.chains else None
-    run(args.mode, args.months, cf, args.max_tokens_per_chain)
+    run(args.mode, args.months, cf, args.max_tokens_per_chain, args.max_chunks)
 
 
 if __name__ == "__main__":
