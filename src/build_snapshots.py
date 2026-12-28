@@ -931,6 +931,51 @@ def _analyze_product(
     for r in chain_migration_quarterly:
         r["volume_usd"] = _money(r["volume_usd"])
 
+    # #7 Quarterly Cohort Retention Curve (active, new, returning wallets & repeat rate % per quarter)
+    retention_quarterly = _query(
+        con,
+        """
+        WITH first_q AS (
+            SELECT
+                lower(coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '')) AS cp,
+                strftime(DATE_TRUNC('quarter', min(block_time)), '%Y') || '-Q' || quarter(min(block_time))::VARCHAR AS first_quarter
+            FROM _ext
+            WHERE coalesce(CASE WHEN direction = 'in' THEN from_owner ELSE to_owner END, '') <> ''
+              AND amount_usd > 0.01
+            GROUP BY 1
+        ),
+        q_wallets AS (
+            SELECT
+                strftime(DATE_TRUNC('quarter', e.block_time), '%Y') || '-Q' || quarter(e.block_time)::VARCHAR AS quarter,
+                lower(coalesce(CASE WHEN e.direction = 'in' THEN e.from_owner ELSE e.to_owner END, '')) AS cp,
+                count(*)::BIGINT AS txs,
+                coalesce(sum(e.amount_usd) FILTER (WHERE e.direction = 'in'), 0) AS vol_in
+            FROM _ext e
+            WHERE coalesce(CASE WHEN e.direction = 'in' THEN e.from_owner ELSE e.to_owner END, '') <> ''
+              AND e.amount_usd > 0.01
+            GROUP BY 1, 2
+        )
+        SELECT
+            qw.quarter,
+            count(*)::BIGINT AS active_wallets,
+            count(*) FILTER (WHERE qw.quarter = fq.first_quarter)::BIGINT AS new_wallets,
+            count(*) FILTER (WHERE qw.quarter > fq.first_quarter)::BIGINT AS returning_wallets,
+            count(*) FILTER (WHERE qw.txs >= 2)::BIGINT AS repeat_wallets_in_quarter,
+            coalesce(sum(qw.vol_in) FILTER (WHERE qw.quarter = fq.first_quarter), 0) AS new_volume_usd,
+            coalesce(sum(qw.vol_in) FILTER (WHERE qw.quarter > fq.first_quarter), 0) AS returning_volume_usd
+        FROM q_wallets qw
+        JOIN first_q fq ON qw.cp = fq.cp
+        GROUP BY 1
+        ORDER BY 1
+        """,
+    )
+    for rq in retention_quarterly:
+        aw = int(rq["active_wallets"] or 0)
+        rw = int(rq["returning_wallets"] or 0)
+        rq["repeat_rate_pct"] = _pct(rw, aw)
+        rq["new_volume_usd"] = _money(rq["new_volume_usd"])
+        rq["returning_volume_usd"] = _money(rq["returning_volume_usd"])
+
     insights = {
         "concentration_top10_pct": concentration_top10_pct,
         "activity_heatmap": activity_heatmap,
@@ -942,6 +987,7 @@ def _analyze_product(
             "active_any_3_months": int(streak_row["active_any_3_months"] or 0),
         },
         "chain_migration_quarterly": chain_migration_quarterly,
+        "retention_quarterly": retention_quarterly,
     }
 
     inflow = _money(total["inflow_usd"])

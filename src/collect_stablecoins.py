@@ -131,6 +131,33 @@ def _solana_top_holders(mint: str, circ_supply: float | None, api_key: str) -> t
     return holders, top5_pct
 
 
+def _ethereum_top_holders(contract: str, decimals: int, circ_supply: float | None) -> tuple[list[dict], float | None]:
+    """Fetch top 20 ERC-20 holders on Ethereum mainnet via Ethplorer public freekey."""
+    try:
+        url = f"https://api.ethplorer.io/getTopTokenHolders/{contract}?apiKey=freekey&limit=20"
+        r = requests.get(url, headers={"User-Agent": "AfricaChainIndex/1.0"}, timeout=15)
+        if r.status_code != 200:
+            return [], None
+        vals = r.json().get("holders") or []
+        if not isinstance(vals, list) or not vals:
+            return [], None
+        holders: list[dict] = []
+        scale = 10 ** decimals
+        for item in vals[:20]:
+            raw_bal = item.get("rawBalance") or item.get("balance")
+            if raw_bal is None:
+                continue
+            amt = float(raw_bal) / scale
+            if amt <= 0:
+                continue
+            pct = round((amt / circ_supply) * 100.0, 2) if (circ_supply and circ_supply > 0) else item.get("share")
+            holders.append({"address": str(item.get("address", "")).lower(), "balance_local": round(amt, 2), "share_pct": pct})
+        top5_pct = round(sum(float(h["share_pct"] or 0.0) for h in holders[:5]), 2) if holders else None
+        return holders, top5_pct
+    except Exception:
+        return [], None
+
+
 def _load_latest_fx(s3, bucket: str) -> dict[str, float]:
     rates: dict[str, float] = {}
     try:
@@ -316,6 +343,9 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
             top_holders, top5_pct = _solana_top_holders(addr, total_sup, api_key)
         else:
             total_sup, excl_amt, excl_details = _evm_supply_and_excluded(chain, addr, dec, excl, api_key)
+            if chain == "ethereum":
+                top_holders, top5_pct = _ethereum_top_holders(addr, dec, total_sup)
+                time.sleep(0.55)  # Ethplorer freekey rate limit (~2 req/s)
         time.sleep(0.12)
 
         circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
@@ -392,7 +422,7 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         "methodology": {
             "market_cap_definition": "Real circulating_supply (totalSupply minus known unissued treasury, zero, and dead addresses) multiplied by live USD FX rate.",
             "venue_share_note": "venue_usage_by_token shows each public venue's share of tracked onchain inflow volume for that local stablecoin (0 double-counting).",
-            "top_holders_note": "Full top-20 holder balances require dedicated transfer indexing; excluded/treasury wallets are reported in excluded_wallets.",
+            "top_holders_note": "Top-20 holder balances & top-5 concentration are indexed on Solana (getTokenLargestAccounts) and Ethereum mainnet (Ethplorer). Other EVM chains report known excluded/treasury wallets in excluded_wallets.",
         },
         "by_token": sorted(
             [
