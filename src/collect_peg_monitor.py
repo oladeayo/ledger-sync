@@ -67,18 +67,18 @@ def _best_dex_pool(address: str) -> dict | None:
 
 
 def collect_peg_monitor(sync_config: bool = False, upload: bool = True) -> dict:
-    load_env()
-    s3 = make_s3() if (upload or sync_config) else None
-    bucket = get_bucket() if s3 is not None else ""
+    env = load_env(ROOT / ".env")
+    s3 = make_s3(env) if (upload or sync_config) else None
+    bucket = get_bucket(env) if s3 is not None else ""
     if sync_config and s3 is not None:
-        sync_config_from_r2(s3, bucket)
+        sync_config_from_r2(s3, bucket, ROOT / "config")
 
     cfg_path = ROOT / "config" / "stablecoins.json"
     if not cfg_path.exists():
         log.warning("config/stablecoins.json missing; aborting peg monitor.")
         return {}
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    tokens = cfg.get("tokens") or []
+    tokens = cfg if isinstance(cfg, list) else (cfg.get("tokens") or [])
 
     fx_usd = _fetch_official_usd_per_unit()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
