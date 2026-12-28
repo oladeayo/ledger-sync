@@ -131,19 +131,28 @@ def _solana_top_holders(mint: str, circ_supply: float | None, api_key: str) -> t
     return holders, top5_pct
 
 
-def _ethereum_top_holders(contract: str, decimals: int, circ_supply: float | None) -> tuple[list[dict], float | None]:
-    """Fetch top 20 ERC-20 holders on Ethereum mainnet via Ethplorer public freekey."""
+def _ethereum_top_holders(
+    contract: str,
+    decimals: int,
+    circ_supply: float | None,
+    exclude_holders: list[str] | None = None,
+) -> tuple[list[dict], float | None]:
+    """Fetch top 20 circulating ERC-20 holders on Ethereum mainnet via Ethplorer freekey."""
     try:
-        url = f"https://api.ethplorer.io/getTopTokenHolders/{contract}?apiKey=freekey&limit=20"
+        url = f"https://api.ethplorer.io/getTopTokenHolders/{contract}?apiKey=freekey&limit=50"
         r = requests.get(url, headers={"User-Agent": "AfricaChainIndex/1.0"}, timeout=15)
         if r.status_code != 200:
             return [], None
         vals = r.json().get("holders") or []
         if not isinstance(vals, list) or not vals:
             return [], None
+        excluded_set = {a.lower() for a in (exclude_holders or [])} | set(DEAD_ADDRS)
         holders: list[dict] = []
         scale = 10 ** decimals
-        for item in vals[:20]:
+        for item in vals:
+            addr = str(item.get("address", "")).lower()
+            if addr in excluded_set:
+                continue
             raw_bal = item.get("rawBalance") or item.get("balance")
             if raw_bal is None:
                 continue
@@ -151,8 +160,10 @@ def _ethereum_top_holders(contract: str, decimals: int, circ_supply: float | Non
             if amt <= 0:
                 continue
             pct = round((amt / circ_supply) * 100.0, 2) if (circ_supply and circ_supply > 0) else item.get("share")
-            holders.append({"address": str(item.get("address", "")).lower(), "balance_local": round(amt, 2), "share_pct": pct})
-        top5_pct = round(sum(float(h["share_pct"] or 0.0) for h in holders[:5]), 2) if holders else None
+            holders.append({"address": addr, "balance_local": round(amt, 2), "share_pct": pct})
+            if len(holders) >= 20:
+                break
+        top5_pct = round(min(100.0, sum(float(h["share_pct"] or 0.0) for h in holders[:5])), 2) if holders else None
         return holders, top5_pct
     except Exception:
         return [], None
@@ -462,17 +473,18 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         top5_pct: float | None = None
         if chain == "solana":
             total_sup, excl_amt, excl_details = _solana_supply(addr, api_key)
-            top_holders, top5_pct = _solana_top_holders(addr, total_sup, api_key)
+            circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
+            top_holders, top5_pct = _solana_top_holders(addr, circ_sup, api_key)
         else:
             total_sup, excl_amt, excl_details = _evm_supply_and_excluded(chain, addr, dec, excl, api_key)
+            circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
             if chain == "ethereum":
-                top_holders, top5_pct = _ethereum_top_holders(addr, dec, total_sup)
+                top_holders, top5_pct = _ethereum_top_holders(addr, dec, circ_sup, excl)
                 time.sleep(0.55)  # Ethplorer freekey rate limit (~2 req/s)
             if not top_holders:
-                top_holders, top5_pct = _evm_top_holders_via_rpc(chain, addr, dec, total_sup, excl, api_key)
+                top_holders, top5_pct = _evm_top_holders_via_rpc(chain, addr, dec, circ_sup, excl, api_key)
         time.sleep(0.12)
 
-        circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
         usd_rate = fx.get(currency, 0.0)
         local_per_usd = round(1.0 / usd_rate, 4) if usd_rate > 0 else None
         mcap_usd = round((circ_sup or 0.0) * usd_rate, 2) if circ_sup is not None else 0.0
