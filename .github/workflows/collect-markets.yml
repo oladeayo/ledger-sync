@@ -2,8 +2,8 @@ name: Collect Markets
 
 on:
   schedule:
-    # Runs once daily at 04:00 UTC (05:00 WAT) to keep prediction-market catalogs fresh.
-    - cron: "0 4 * * *"
+    # Daily 02:00 UTC (03:00 WAT) — kicks off daily maintenance window.
+    - cron: "0 2 * * *"
   workflow_dispatch:
 
 jobs:

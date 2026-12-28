@@ -11,6 +11,10 @@ on:
         required: false
         default: false
 
+concurrency:
+  group: collect-evm
+  cancel-in-progress: false
+
 jobs:
   collect:
     runs-on: ubuntu-latest

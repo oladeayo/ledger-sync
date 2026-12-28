@@ -2,22 +2,28 @@ name: Collect Global Stablecoin Activity
 
 on:
   schedule:
-    # Runs once daily at 05:00 UTC (15 mins after global stablecoins supply at 04:45 UTC).
+    # Daily incremental sync at 05:00 UTC
     - cron: "0 5 * * *"
+    # Auto-backfill every 2 hours (resumes cleanly from R2 checkpoint; exits in seconds once all 24m are done!)
+    - cron: "15 */2 * * *"
   workflow_dispatch:
     inputs:
       mode:
         description: "Run mode: daily or backfill"
         required: false
-        default: "daily"
+        default: "backfill"
       months:
         description: "Months to backfill (when mode=backfill)"
         required: false
-        default: "12"
+        default: "24"
       chains:
         description: "Comma-separated chains (empty = all)"
         required: false
-        default: ""
+        default: "arbitrum,avalanche,optimism,base,polygon,celo,gnosis,bnb"
+      max_chunks:
+        description: "Max (chain, month) checkpoints per run (0 = unlimited)"
+        required: false
+        default: "8"
 
 concurrency:
   group: global-activity
@@ -26,7 +32,7 @@ concurrency:
 jobs:
   global-activity:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       CI: "true"
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -41,5 +47,14 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Run global stablecoin activity collector
-        run: python -m src.collect_global_activity --mode "${{ github.event.inputs.mode || 'daily' }}" --months "${{ github.event.inputs.months || '12' }}" --chains "${{ github.event.inputs.chains || '' }}"
+      - name: Run daily incremental sync
+        if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'daily'
+        run: python -m src.collect_global_activity --mode daily
+      - name: Run auto-resuming 24-month backfill chunk
+        if: github.event.schedule == '15 */2 * * *' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'daily')
+        run: |
+          python -m src.collect_global_activity \
+            --mode backfill \
+            --months "${{ github.event.inputs.months || '24' }}" \
+            --chains "${{ github.event.inputs.chains || 'arbitrum,avalanche,optimism,base,polygon,celo,gnosis,bnb' }}" \
+            --max-chunks "${{ github.event.inputs.max_chunks || '8' }}"

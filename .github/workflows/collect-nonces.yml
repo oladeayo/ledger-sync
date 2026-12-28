@@ -2,8 +2,8 @@ name: Collect Wallet Nonces
 
 on:
   schedule:
-    # Runs once daily at 04:30 UTC (1 RPC call per configured wallet).
-    - cron: "30 4 * * *"
+    # Daily 02:15 UTC (03:15 WAT) — 1 RPC call per configured wallet.
+    - cron: "15 2 * * *"
   workflow_dispatch:
 
 jobs:

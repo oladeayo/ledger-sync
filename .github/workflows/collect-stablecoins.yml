@@ -2,8 +2,8 @@ name: Collect Stablecoins
 
 on:
   schedule:
-    # Runs once daily at 04:15 UTC, completely separate from product collectors.
-    - cron: "15 4 * * *"
+    # Daily 02:30 UTC (03:30 WAT) — regional supply, holders & venue shares from 00:45 Parquet.
+    - cron: "30 2 * * *"
   workflow_dispatch:
 
 jobs:

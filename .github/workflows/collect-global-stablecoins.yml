@@ -2,8 +2,8 @@ name: Collect Global Stablecoins
 
 on:
   schedule:
-    # Runs once daily at 04:45 UTC (30 mins after regional stablecoins at 04:15 UTC).
-    - cron: "45 4 * * *"
+    # Daily 03:00 UTC (04:00 WAT) — 30 min after regional stablecoins.
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 jobs:
