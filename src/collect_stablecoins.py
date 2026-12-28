@@ -49,6 +49,8 @@ EVM_HOSTS = {
 PUBLIC_RPCS = {
     "celo": "https://forno.celo.org",
     "arc": "https://rpc.mainnet.arc.io",
+    "assetchain": "https://mainnet-rpc.assetchain.org",
+    "monad": "https://rpc2.monad.xyz",
 }
 SOLANA_PUBLIC = "https://api.mainnet-beta.solana.com"
 
@@ -116,6 +118,23 @@ def _evm_supply_and_excluded(chain: str, contract: str, decimals: int, exclude_h
         time.sleep(0.08)
 
     return total_supply, excluded_total, excluded_details
+
+
+def _stellar_supply(asset_code: str, issuer: str) -> tuple[float | None, float, list[dict]]:
+    """Fetch circulating supply for a Stellar asset from Horizon."""
+    try:
+        url = f"https://horizon.stellar.org/assets?asset_code={asset_code}&asset_issuer={issuer}"
+        r = requests.get(url, headers={"User-Agent": "AfricaChainIndex/1.0"}, timeout=15)
+        if r.status_code != 200:
+            return None, 0.0, []
+        recs = (r.json().get("_embedded") or {}).get("records") or []
+        if not recs:
+            return None, 0.0, []
+        bals = recs[0].get("balances") or {}
+        amt = float(bals.get("authorized", 0) or 0) + float(bals.get("authorized_to_maintain_liabilities", 0) or 0)
+        return amt, 0.0, []
+    except Exception:
+        return None, 0.0, []
 
 
 def _solana_supply(mint: str, api_key: str) -> tuple[float | None, float, list[dict]]:
@@ -489,6 +508,10 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
             total_sup, excl_amt, excl_details = _solana_supply(addr, api_key)
             circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
             top_holders, top5_pct = _solana_top_holders(addr, circ_sup, api_key)
+        elif chain == "stellar":
+            asset_code = tok.get("asset_code") or name.upper()
+            total_sup, excl_amt, excl_details = _stellar_supply(asset_code, addr)
+            circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
         else:
             total_sup, excl_amt, excl_details = _evm_supply_and_excluded(chain, addr, dec, excl, api_key)
             circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
