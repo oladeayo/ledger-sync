@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .build_snapshots import build_snapshots
 from .collect_markets import collect_markets
+from .collect_global_stablecoins import collect_global_stablecoins
 from .collect_stablecoins import collect_stablecoins
 from .collect_wallet_nonces import collect_wallet_nonces
 from .collectors.registry import REGISTRY, CollectContext, get_collector
@@ -317,6 +318,10 @@ def main() -> None:
     p_stb.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
     p_stb.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
 
+    p_gstb = sub.add_parser("global-stablecoins", help="Fetch global non-USD local stablecoin metrics into R2")
+    p_gstb.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
+    p_gstb.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
+
     p_non = sub.add_parser("nonces", help="Track daily EVM wallet outbound nonces into R2")
     p_non.add_argument("--sync-config", action="store_true", help="Pull config/ from R2 first")
     p_non.add_argument("--no-upload", action="store_true", help="Fetch locally without uploading")
@@ -354,6 +359,11 @@ def main() -> None:
         )
     elif args.cmd == "stablecoins":
         collect_stablecoins(
+            sync_config=args.sync_config,
+            upload=not args.no_upload,
+        )
+    elif args.cmd == "global-stablecoins":
+        collect_global_stablecoins(
             sync_config=args.sync_config,
             upload=not args.no_upload,
         )

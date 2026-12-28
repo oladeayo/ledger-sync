@@ -9,5 +9,6 @@ node_modules/
 config/projects.json
 config/markets.json
 config/stablecoins.json
+config/global_stablecoins.json
 config/wallet_nonces.json
 config/wallets/
