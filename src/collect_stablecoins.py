@@ -158,6 +158,128 @@ def _ethereum_top_holders(contract: str, decimals: int, circ_supply: float | Non
         return [], None
 
 
+def _evm_top_holders_via_rpc(
+    chain: str,
+    contract: str,
+    decimals: int,
+    circ_supply: float | None,
+    exclude_holders: list[str],
+    api_key: str,
+) -> tuple[list[dict], float | None]:
+    """Discover active ERC-20 wallets via Transfer logs / Alchemy and verify live balanceOf."""
+    url = _evm_url(chain, api_key)
+    if not url:
+        return [], None
+    excl = {a.lower() for a in exclude_holders} | set(DEAD_ADDRS)
+    candidates: set[str] = set()
+
+    # Fast path: Alchemy asset transfers (works on Base, BNB, Polygon, Celo, etc.)
+    if "alchemy.com" in url:
+        page_key = None
+        for _ in range(3):
+            params: dict = {
+                "fromBlock": "0x0",
+                "toBlock": "latest",
+                "contractAddresses": [contract],
+                "category": ["erc20"],
+                "order": "desc",
+                "maxCount": "0x3e8",
+                "withMetadata": False,
+            }
+            if page_key:
+                params["pageKey"] = page_key
+            res = _rpc(url, "alchemy_getAssetTransfers", [params], retries=2)
+            if not isinstance(res, dict):
+                break
+            txs = res.get("transfers") or []
+            for tx in txs:
+                to_addr = str(tx.get("to") or "").lower()
+                if to_addr.startswith("0x") and len(to_addr) == 42 and to_addr not in excl:
+                    candidates.add(to_addr)
+            page_key = res.get("pageKey")
+            if not page_key or len(candidates) >= 250:
+                break
+            time.sleep(0.08)
+
+    # Fallback: eth_getLogs Transfer topic on recent blocks (handles Arc & public RPCs)
+    if not candidates:
+        head_hex = _rpc(url, "eth_blockNumber", [], retries=2)
+        if isinstance(head_hex, str) and head_hex.startswith("0x"):
+            head = int(head_hex, 16)
+            step = 50_000
+            for end in range(head, max(head - 500_000, 0), -step):
+                start = max(end - step + 1, 0)
+                logs = _rpc(
+                    url,
+                    "eth_getLogs",
+                    [
+                        {
+                            "fromBlock": hex(start),
+                            "toBlock": hex(end),
+                            "address": contract,
+                            "topics": ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"],
+                        }
+                    ],
+                    retries=2,
+                )
+                if isinstance(logs, list):
+                    for lg in logs:
+                        topics = lg.get("topics") or []
+                        if len(topics) >= 3:
+                            to_addr = ("0x" + topics[2][-40:]).lower()
+                            if to_addr not in excl:
+                                candidates.add(to_addr)
+                if len(candidates) >= 200:
+                    break
+                time.sleep(0.06)
+
+    if not candidates:
+        return [], None
+
+    # Verify live exact onchain balanceOf for candidate wallets via JSON-RPC batch
+    addrs = sorted(candidates)[:250]
+    scale = 10 ** decimals
+    balances: list[tuple[str, float]] = []
+    batch_size = 50
+    for i in range(0, len(addrs), batch_size):
+        chunk = addrs[i : i + batch_size]
+        batch = [
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "eth_call",
+                "params": [{"to": contract, "data": "0x70a08231" + a.replace("0x", "").zfill(64)}, "latest"],
+            }
+            for idx, a in enumerate(chunk)
+        ]
+        try:
+            r = requests.post(url, json=batch, timeout=20)
+            r.raise_for_status()
+            resp = r.json()
+            if isinstance(resp, list):
+                for item in resp:
+                    idx = item.get("id")
+                    val = item.get("result")
+                    if isinstance(idx, int) and 0 <= idx < len(chunk) and isinstance(val, str) and val.startswith("0x") and len(val) > 2:
+                        amt = int(val, 16) / scale
+                        if amt > 0:
+                            balances.append((chunk[idx], amt))
+        except Exception:
+            pass
+        time.sleep(0.08)
+
+    if not balances:
+        return [], None
+
+    balances.sort(key=lambda x: -x[1])
+    holders: list[dict] = []
+    for addr, amt in balances[:20]:
+        pct = round((amt / circ_supply) * 100.0, 2) if (circ_supply and circ_supply > 0) else None
+        holders.append({"address": addr, "balance_local": round(amt, 2), "share_pct": pct})
+    top5_pct = round(sum(float(h["share_pct"] or 0.0) for h in holders[:5]), 2) if (circ_supply and circ_supply > 0 and holders) else None
+    return holders, top5_pct
+
+
 def _load_latest_fx(s3, bucket: str) -> dict[str, float]:
     rates: dict[str, float] = {}
     try:
@@ -346,6 +468,8 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
             if chain == "ethereum":
                 top_holders, top5_pct = _ethereum_top_holders(addr, dec, total_sup)
                 time.sleep(0.55)  # Ethplorer freekey rate limit (~2 req/s)
+            if not top_holders:
+                top_holders, top5_pct = _evm_top_holders_via_rpc(chain, addr, dec, total_sup, excl, api_key)
         time.sleep(0.12)
 
         circ_sup = max(0.0, (total_sup or 0.0) - excl_amt) if total_sup is not None else None
@@ -422,7 +546,7 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         "methodology": {
             "market_cap_definition": "Real circulating_supply (totalSupply minus known unissued treasury, zero, and dead addresses) multiplied by live USD FX rate.",
             "venue_share_note": "venue_usage_by_token shows each public venue's share of tracked onchain inflow volume for that local stablecoin (0 double-counting).",
-            "top_holders_note": "Top-20 holder balances & top-5 concentration are indexed on Solana (getTokenLargestAccounts) and Ethereum mainnet (Ethplorer). Other EVM chains report known excluded/treasury wallets in excluded_wallets.",
+            "top_holders_note": "Top-20 holder balances & top-5 concentration are indexed on Solana (getTokenLargestAccounts), Ethereum mainnet (Ethplorer), and all other EVM chains (Base, BNB, Polygon, Celo, Arc) via live balanceOf verification on recent Transfer recipients.",
         },
         "by_token": sorted(
             [
