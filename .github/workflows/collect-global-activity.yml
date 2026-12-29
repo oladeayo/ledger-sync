@@ -4,8 +4,8 @@ on:
   schedule:
     # Daily incremental sync at 05:00 UTC
     - cron: "0 5 * * *"
-    # Auto-backfill every 2 hours (resumes cleanly from R2 checkpoint; exits in seconds once all 24m are done!)
-    - cron: "15 */2 * * *"
+    # Auto-backfill every 10 minutes (resumes cleanly from R2 checkpoint; exits in seconds once all 24m are done!)
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -51,7 +51,7 @@ jobs:
         if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'daily'
         run: python -m src.collect_global_activity --mode daily
       - name: Run auto-resuming 24-month backfill chunk
-        if: github.event.schedule == '15 */2 * * *' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'daily')
+        if: github.event.schedule == '*/10 * * * *' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'daily')
         run: |
           python -m src.collect_global_activity \
             --mode backfill \
