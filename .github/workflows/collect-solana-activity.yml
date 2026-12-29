@@ -1,0 +1,44 @@
+name: Collect Solana Stablecoin Activity
+
+on:
+  schedule:
+    # Runs once daily at 05:30 UTC via Helius Enhanced Transactions API.
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+    inputs:
+      max_pages:
+        description: "Max Helius pages (100 txs/page) per mint"
+        required: false
+        default: "25"
+      lookback_days:
+        description: "Lookback window in days"
+        required: false
+        default: "365"
+
+concurrency:
+  group: global-activity
+  cancel-in-progress: false
+
+jobs:
+  solana-activity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI: "true"
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Collect Solana local stablecoin SPL activity
+        run: |
+          python -m src.collect_solana_activity \
+            --max-pages "${{ github.event.inputs.max_pages || '25' }}" \
+            --lookback-days "${{ github.event.inputs.lookback_days || '365' }}"
