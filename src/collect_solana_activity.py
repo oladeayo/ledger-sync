@@ -79,7 +79,7 @@ def _fetch_helius_page(mint: str, api_key: str, before: str | None = None, limit
     return []
 
 
-def run(max_pages_per_mint: int = 25, lookback_days: int = 365, only_tokens: list[str] | None = None) -> None:
+def run(max_pages_per_mint: int = 25, lookback_days: int = 365, only_tokens: list[str] | None = None, reset_cursor: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
     env_path = Path(r"c:\Users\User\Desktop\Africa Chain Index\pipeline\.env")
     if env_path.exists():
@@ -110,7 +110,7 @@ def run(max_pages_per_mint: int = 25, lookback_days: int = 365, only_tokens: lis
         mint = m["address"]
         tok = m["token_name"]
         cur = m["currency"]
-        stop_sig = cursors.get(mint)
+        stop_sig = None if reset_cursor else cursors.get(mint)
         before: str | None = None
         newest_sig: str | None = None
         buckets = defaultdict(lambda: {"transfers": 0, "senders": set(), "receivers": set(), "vol": 0.0, "mint": 0.0, "burn": 0.0})
@@ -174,6 +174,18 @@ def run(max_pages_per_mint: int = 25, lookback_days: int = 365, only_tokens: lis
 
         for ym, b in buckets.items():
             rk = f"{ym}|solana|{tok}"
+            if reset_cursor:
+                rows_map[rk] = {
+                    "month": ym, "chain": "solana", "token": tok, "currency": cur,
+                    "transfers": b["transfers"],
+                    "active_senders": len(b["senders"]),
+                    "active_receivers": len(b["receivers"]),
+                    "transfer_vol_usd": round(_to_usd(b["vol"], cur, fx), 2),
+                    "mint_vol_usd": round(_to_usd(b["mint"], cur, fx), 2),
+                    "burn_vol_usd": round(_to_usd(b["burn"], cur, fx), 2),
+                    "net_mint_usd": round(_to_usd(b["mint"], cur, fx) - _to_usd(b["burn"], cur, fx), 2),
+                }
+                continue
             prev = rows_map.get(rk, {
                 "month": ym, "chain": "solana", "token": tok, "currency": cur,
                 "transfers": 0, "active_senders": 0, "active_receivers": 0,
@@ -204,9 +216,10 @@ def main() -> None:
     p.add_argument("--max-pages", type=int, default=25)
     p.add_argument("--lookback-days", type=int, default=365)
     p.add_argument("--tokens", type=str, default="")
+    p.add_argument("--reset-cursor", action="store_true")
     args = p.parse_args()
     only = [x.strip() for x in args.tokens.split(",") if x.strip()] if args.tokens else None
-    run(args.max_pages, args.lookback_days, only)
+    run(args.max_pages, args.lookback_days, only, args.reset_cursor)
 
 
 if __name__ == "__main__":
