@@ -247,6 +247,7 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 "category": cfg.get("category", "other"),
                 "chains": set(chains),
                 "exclude_counterparties": {a.lower() for a in cfg.get("exclude_counterparties", [])},
+                "exclude_tokens": {t.upper() for t in cfg.get("exclude_tokens_from_inflow", [])},
                 "retail_cap_usd": float(cfg.get("retail_cap_usd", 5000.0)),
                 "methodology": dict(cfg.get("methodology", {})),
                 "historical_chain_scale": dict(cfg.get("historical_chain_scale", {})),
@@ -259,6 +260,7 @@ def _project_meta(projects_cfg: dict) -> dict[str, dict]:
                 meta[pid]["visibility"] = "private"
             meta[pid]["chains"].update(chains)
             meta[pid]["exclude_counterparties"].update(a.lower() for a in cfg.get("exclude_counterparties", []))
+            meta[pid]["exclude_tokens"].update(t.upper() for t in cfg.get("exclude_tokens_from_inflow", []))
             if "retail_cap_usd" in cfg:
                 meta[pid]["retail_cap_usd"] = float(cfg["retail_cap_usd"])
             if cfg.get("methodology"):
@@ -372,6 +374,7 @@ def _analyze_product(
     files: list[str],
     allowed_chains: set[str] | None = None,
     exclude_counterparties: set[str] | None = None,
+    exclude_tokens: set[str] | None = None,
     retail_cap_usd: float = 5000.0,
     historical_chain_scale: dict[str, float] | None = None,
     historical_scale_before: str | None = None,
@@ -386,7 +389,10 @@ def _analyze_product(
     excl_sql = ""
     if exclude_counterparties:
         quoted_ex = ", ".join(f"'{a.lower()}'" for a in sorted(exclude_counterparties))
-        excl_sql = f"AND lower(coalesce(r.from_owner, '')) NOT IN ({quoted_ex}) AND lower(coalesce(r.to_owner, '')) NOT IN ({quoted_ex})"
+        excl_sql += f" AND lower(coalesce(r.from_owner, '')) NOT IN ({quoted_ex}) AND lower(coalesce(r.to_owner, '')) NOT IN ({quoted_ex})"
+    if exclude_tokens:
+        quoted_tok = ", ".join(f"'{t.upper()}'" for t in sorted(exclude_tokens))
+        excl_sql += f" AND upper(coalesce(r.token, '')) NOT IN ({quoted_tok})"
     scale_expr = "1.0"
     if historical_chain_scale and historical_scale_before:
         whens = " ".join(
@@ -1247,6 +1253,7 @@ def build_snapshots(skip_sync: bool = False, upload: bool = True, sync_config: b
             files,
             allowed_chains=pmeta.get("chains") or None,
             exclude_counterparties=pmeta.get("exclude_counterparties") or None,
+            exclude_tokens=pmeta.get("exclude_tokens") or None,
             retail_cap_usd=pmeta.get("retail_cap_usd", 5000.0),
             historical_chain_scale=pmeta.get("historical_chain_scale") or None,
             historical_scale_before=pmeta.get("historical_scale_before") or None,
