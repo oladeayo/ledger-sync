@@ -64,7 +64,7 @@ def _load_solana_configs(s3, bucket: str) -> list[dict]:
 
 
 def _fetch_helius_page(mint: str, api_key: str, before: str | None = None, limit: int = 100) -> list[dict]:
-    url = f"https://api.helius.xyz/v0/addresses/{mint}/transactions?api-key={api_key}&type=TRANSFER&limit={limit}"
+    url = f"https://api.helius.xyz/v0/addresses/{mint}/transactions?api-key={api_key}&limit={limit}"
     if before:
         url += f"&before={before}"
     req = urllib.request.Request(url, headers=HEADERS)
@@ -161,7 +161,7 @@ def run(max_pages_per_mint: int = 25, lookback_days: int = 365, only_tokens: lis
             if hit_stop:
                 break
             before = txs[-1].get("signature")
-            if not before or len(txs) < 100:
+            if not before:
                 break
             time.sleep(0.12)
 
