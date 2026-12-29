@@ -473,6 +473,62 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
         log.info("DAILY DONE -> $%.2f total transfer vol across %d chains", payload["totals"]["total_transfer_vol_usd"], len(payload["chains_covered"]))
         return
 
+    # === UNCAP MODE: re-fetch ONLY rows that hit the 40,000 page cap with max_pages=500 ===
+    if mode == "uncap":
+        cfg_lookup = {(c["chain"], c["token_name"]): c for c in cfg}
+        capped = [
+            r for r in rows_map.values()
+            if int(r.get("transfers", 0)) == 40_000
+            and (not chains_filter or r["chain"] in {_norm_chain(c) for c in chains_filter})
+        ]
+        capped.sort(key=lambda r: (r["chain"], r["token"], r["month"]), reverse=True)
+        log.info("UNCAP: found %d rows capped at 40,000 (max_chunks=%s)", len(capped), max_chunks or "all")
+        if max_chunks > 0:
+            capped = capped[:max_chunks]
+
+        latest_cache: dict[str, int] = {}
+        done_n = 0
+        for r in capped:
+            ch, tok, ym, cur = r["chain"], r["token"], r["month"], r["currency"]
+            meta = cfg_lookup.get((ch, tok))
+            if not meta:
+                log.warning("  [%s %s %s] missing config — skipped", ch, ym, tok)
+                continue
+            url = _rpc_url(ch, api_key)
+            if not url:
+                continue
+            if ch not in latest_cache:
+                latest_cache[ch] = _get_latest_block(url)
+            t0, t1 = _month_bounds(ym)
+            try:
+                b0 = _find_block_at_ts(url, t0, latest_cache[ch])
+                b1 = _find_block_at_ts(url, t1, latest_cache[ch])
+                txs = _fetch_contract_transfers(url, meta["address"], b0, b1, max_pages=500)
+            except Exception as e:
+                log.warning("  [%s %s %s] error: %s", ch, ym, tok, e)
+                continue
+            if not txs:
+                continue
+            st = _decode_asset_transfer_stats(txs)
+            t_usd = _to_usd(st["transfer_vol_local"], cur, fx)
+            m_usd = _to_usd(st["mint_vol_local"], cur, fx)
+            b_usd = _to_usd(st["burn_vol_local"], cur, fx)
+            rows_map[f"{ym}|{ch}|{tok}"] = {
+                "month": ym, "chain": ch, "token": tok, "currency": cur,
+                "transfers": st["transfers"],
+                "active_senders": st["active_senders"],
+                "active_receivers": st["active_receivers"],
+                "transfer_vol_usd": round(t_usd, 2),
+                "mint_vol_usd": round(m_usd, 2),
+                "burn_vol_usd": round(b_usd, 2),
+                "net_mint_usd": round(m_usd - b_usd, 2),
+            }
+            done_n += 1
+            payload = _rebuild_and_publish(s3, bucket, rows_map)
+            log.info("  UNCAP [%s %s %s] 40,000 -> %d txs ($%.2f) | global=$%.2f", ch, ym, tok, st["transfers"], t_usd, payload["totals"]["total_transfer_vol_usd"])
+        log.info("UNCAP BATCH DONE: %d rows upgraded", done_n)
+        return
+
     # === HISTORICAL BACKFILL MODE (alchemy_getAssetTransfers) ===
     target_months = _recent_months(months)
     log.info("BACKFILL: %d months (%s -> %s) across %s (max_chunks=%s)", months, target_months[-1], target_months[0], sorted(by_chain_cfg.keys()), max_chunks or "all")
@@ -553,7 +609,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["daily", "backfill"], default="daily")
+    p.add_argument("--mode", choices=["daily", "backfill", "uncap"], default="daily")
     p.add_argument("--months", type=int, default=12)
     p.add_argument("--chains", type=str, default="")
     p.add_argument("--max-tokens-per-chain", type=int, default=0)

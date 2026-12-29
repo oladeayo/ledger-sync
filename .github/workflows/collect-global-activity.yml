@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: daily or backfill"
+        description: "Run mode: daily, backfill, or uncap (re-fetch 40K-capped rows up to 500K txs)"
         required: false
-        default: "backfill"
+        default: "uncap"
       months:
         description: "Months to backfill (when mode=backfill)"
         required: false
@@ -49,10 +49,17 @@ jobs:
         if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'daily'
         run: python -m src.collect_global_activity --mode daily
       - name: Run auto-resuming 24-month backfill chunk
-        if: github.event.schedule == '*/10 * * * *' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'daily')
+        if: github.event.inputs.mode == 'backfill'
         run: |
           python -m src.collect_global_activity \
             --mode backfill \
             --months "${{ github.event.inputs.months || '24' }}" \
             --chains "${{ github.event.inputs.chains || 'arbitrum,avalanche,optimism,base,polygon,celo,gnosis,bnb' }}" \
             --max-chunks "${{ github.event.inputs.max_chunks || '24' }}"
+      - name: Run uncap pass on 40K-capped rows (max 500K txs/row)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'uncap'
+        run: |
+          python -m src.collect_global_activity \
+            --mode uncap \
+            --chains "${{ github.event.inputs.chains || '' }}" \
+            --max-chunks "${{ github.event.inputs.max_chunks || '25' }}"
