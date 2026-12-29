@@ -23,7 +23,7 @@ on:
       max_chunks:
         description: "Max (chain, month) checkpoints per run (0 = unlimited)"
         required: false
-        default: "8"
+        default: "24"
 
 concurrency:
   group: global-activity
@@ -57,4 +57,4 @@ jobs:
             --mode backfill \
             --months "${{ github.event.inputs.months || '24' }}" \
             --chains "${{ github.event.inputs.chains || 'arbitrum,avalanche,optimism,base,polygon,celo,gnosis,bnb' }}" \
-            --max-chunks "${{ github.event.inputs.max_chunks || '8' }}"
+            --max-chunks "${{ github.event.inputs.max_chunks || '24' }}"
