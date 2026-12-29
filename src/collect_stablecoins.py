@@ -466,6 +466,13 @@ def collect_stablecoins(sync_config: bool = False, upload: bool = True) -> dict:
         n = sync_config_from_r2(s3, bucket, ROOT / "config")
         log.info("Synced %d config files from R2", n)
 
+    if not CACHE.exists() or not any(CACHE.rglob("*.parquet")):
+        try:
+            from .build_snapshots import sync_curated_cache
+            sync_curated_cache(s3, bucket)
+        except Exception as exc:
+            log.warning("Could not sync curated Parquet cache: %s", exc)
+
     cfg_path = ROOT / "config" / "stablecoins.json"
     if not cfg_path.exists():
         log.warning("No config/stablecoins.json found; skipping stablecoins collection.")
