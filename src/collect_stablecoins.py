@@ -47,6 +47,10 @@ EVM_HOSTS = {
     "celo": "https://celo-mainnet.g.alchemy.com/v2/{key}",
 }
 PUBLIC_RPCS = {
+    "ethereum": "https://ethereum-rpc.publicnode.com",
+    "base": "https://mainnet.base.org",
+    "polygon": "https://polygon-bor-rpc.publicnode.com",
+    "bnb": "https://bsc-dataseed.binance.org",
     "celo": "https://forno.celo.org",
     "arc": "https://rpc.mainnet.arc.io",
     "assetchain": "https://mainnet-rpc.assetchain.org",
