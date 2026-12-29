@@ -2,10 +2,8 @@ name: Collect Global Stablecoin Activity
 
 on:
   schedule:
-    # Daily incremental sync at 05:00 UTC
+    # Daily incremental sync at 05:00 UTC (all 192/192 24-month EVM backfill checkpoints complete!)
     - cron: "0 5 * * *"
-    # Auto-backfill every 10 minutes (resumes cleanly from R2 checkpoint; exits in seconds once all 24m are done!)
-    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       mode:
