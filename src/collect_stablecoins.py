@@ -142,20 +142,26 @@ def _stellar_supply(asset_code: str, issuer: str) -> tuple[float | None, float, 
 
 
 def _solana_supply(mint: str, api_key: str) -> tuple[float | None, float, list[dict]]:
-    url = f"https://solana-mainnet.g.alchemy.com/v2/{api_key}" if api_key else SOLANA_PUBLIC
-    res = _rpc(url, "getTokenSupply", [mint])
-    if isinstance(res, dict) and isinstance(res.get("value"), dict):
-        ui = res["value"].get("uiAmount")
-        if ui is not None:
-            return float(ui), 0.0, []
+    urls = [f"https://solana-mainnet.g.alchemy.com/v2/{api_key}", SOLANA_PUBLIC] if api_key else [SOLANA_PUBLIC]
+    for url in urls:
+        res = _rpc(url, "getTokenSupply", [mint])
+        if isinstance(res, dict) and isinstance(res.get("value"), dict):
+            ui = res["value"].get("uiAmount")
+            if ui is not None:
+                return float(ui), 0.0, []
     return None, 0.0, []
 
 
 def _solana_top_holders(mint: str, circ_supply: float | None, api_key: str) -> tuple[list[dict], float | None]:
-    url = f"https://solana-mainnet.g.alchemy.com/v2/{api_key}" if api_key else SOLANA_PUBLIC
-    res = _rpc(url, "getTokenLargestAccounts", [mint])
-    vals = res.get("value") if isinstance(res, dict) else None
-    if not isinstance(vals, list) or not vals:
+    urls = [f"https://solana-mainnet.g.alchemy.com/v2/{api_key}", SOLANA_PUBLIC] if api_key else [SOLANA_PUBLIC]
+    vals = None
+    for url in urls:
+        res = _rpc(url, "getTokenLargestAccounts", [mint])
+        v = res.get("value") if isinstance(res, dict) else None
+        if isinstance(v, list) and v:
+            vals = v
+            break
+    if not vals:
         return [], None
     holders: list[dict] = []
     for item in vals[:20]:
