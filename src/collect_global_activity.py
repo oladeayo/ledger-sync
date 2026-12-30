@@ -386,7 +386,7 @@ def _load_all_evm_configs(s3, bucket: str) -> list[dict]:
     return out
 
 
-def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0, max_chunks: int = 0) -> None:
+def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0, max_chunks: int = 0, only_new: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
     env_path = Path(r"c:\Users\User\Desktop\Africa Chain Index\pipeline\.env")
     if env_path.exists():
@@ -531,6 +531,15 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
 
     # === HISTORICAL BACKFILL MODE (alchemy_getAssetTransfers) ===
     target_months = _recent_months(months)
+    if only_new:
+        present = {(r["chain"], r["token"]) for r in rows_map.values()}
+        filtered = {}
+        for ch, items in by_chain_cfg.items():
+            new_items = [it for it in items if (ch, it["token_name"]) not in present]
+            if new_items:
+                filtered[ch] = new_items
+        by_chain_cfg = filtered
+        log.info("BACKFILL (only_new=True): %d chains with new tokens: %s", len(by_chain_cfg), {k: len(v) for k, v in by_chain_cfg.items()})
     log.info("BACKFILL: %d months (%s -> %s) across %s (max_chunks=%s)", months, target_months[-1], target_months[0], sorted(by_chain_cfg.keys()), max_chunks or "all")
     chunks_done = 0
 
@@ -554,7 +563,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                 log.info("Reached max_chunks=%d — stopping cleanly for next scheduled run", max_chunks)
                 return
             bf_key = f"{ch}|{ym}"
-            if done_bf.get(bf_key):
+            if not only_new and done_bf.get(bf_key):
                 continue
             t0, t1 = _month_bounds(ym)
             try:
@@ -614,9 +623,10 @@ def main() -> None:
     p.add_argument("--chains", type=str, default="")
     p.add_argument("--max-tokens-per-chain", type=int, default=0)
     p.add_argument("--max-chunks", type=int, default=0)
+    p.add_argument("--only-new", action="store_true")
     args = p.parse_args()
     cf = [x.strip() for x in args.chains.split(",") if x.strip()] if args.chains else None
-    run(args.mode, args.months, cf, args.max_tokens_per_chain, args.max_chunks)
+    run(args.mode, args.months, cf, args.max_tokens_per_chain, args.max_chunks, args.only_new)
 
 
 if __name__ == "__main__":

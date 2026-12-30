@@ -51,11 +51,14 @@ PUBLIC_RPCS = {
     "celo":       "https://forno.celo.org",
     "arc":        "https://rpc.mainnet.arc.io",
     "worldchain": "https://worldchain-mainnet.g.alchemy.com/public",
+    "ink":        "https://rpc-gel.inkonchain.com",
+    "tempo":      "https://rpc.tempo.xyz",
 }
 FALLBACK_RPCS = {
     "gnosis": "https://gnosis-rpc.publicnode.com",
     "linea":  "https://linea-rpc.publicnode.com",
     "kaia":   "https://klaytn.drpc.org",
+    "ink":    "https://rpc-qnd.inkonchain.com",
 }
 SOLANA_PUBLIC = "https://api.mainnet-beta.solana.com"
 
