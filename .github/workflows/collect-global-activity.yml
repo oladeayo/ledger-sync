@@ -29,6 +29,10 @@ on:
         description: "Max (chain, month) checkpoints per run (0 = unlimited)"
         required: false
         default: "24"
+      ignore_checkpoints:
+        description: "Re-run all months for selected chains even if checkpointed"
+        required: false
+        default: "false"
 
 concurrency:
   group: global-activity
@@ -62,7 +66,8 @@ jobs:
             --mode backfill \
             --months "${{ github.event.inputs.months || '24' }}" \
             --chains "${{ github.event.inputs.chains || 'arbitrum,avalanche,optimism,base,polygon,celo,gnosis,bnb' }}" \
-            --max-chunks "${{ github.event.inputs.max_chunks || '24' }}"
+            --max-chunks "${{ github.event.inputs.max_chunks || '24' }}" \
+            ${{ github.event.inputs.ignore_checkpoints == 'true' && '--ignore-checkpoints' || '' }}
       - name: Run 24-month backfill for newly added tokens only
         if: github.event.inputs.mode == 'backfill_new'
         run: |

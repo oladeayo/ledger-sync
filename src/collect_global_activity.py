@@ -152,7 +152,7 @@ def _fetch_contract_transfers(
     return out
 
 
-def _decode_asset_transfer_stats(transfers_list: list[dict]) -> dict:
+def _decode_asset_transfer_stats(transfers_list: list[dict], fallback_decimals: int = 18) -> dict:
     transfers = 0
     senders: set[str] = set()
     receivers: set[str] = set()
@@ -163,10 +163,22 @@ def _decode_asset_transfer_stats(transfers_list: list[dict]) -> dict:
     for tx in transfers_list:
         frm = (tx.get("from") or "").lower()
         to = (tx.get("to") or "").lower()
-        try:
-            val = float(tx.get("value") or 0.0)
-        except Exception:
-            val = 0.0
+        val = 0.0
+        raw_v = tx.get("value")
+        if raw_v is not None:
+            try:
+                val = float(raw_v)
+            except Exception:
+                val = 0.0
+        if val == 0.0:
+            rc = tx.get("rawContract") or {}
+            hex_v = rc.get("value")
+            if hex_v:
+                try:
+                    dec = int(rc.get("decimal"), 16) if isinstance(rc.get("decimal"), str) and rc.get("decimal", "").startswith("0x") else int(rc.get("decimal") or fallback_decimals)
+                    val = int(hex_v, 16) / (10 ** dec)
+                except Exception:
+                    val = 0.0
         transfers += 1
         if frm and frm != ZERO_ADDR:
             senders.add(frm)
@@ -386,7 +398,7 @@ def _load_all_evm_configs(s3, bucket: str) -> list[dict]:
     return out
 
 
-def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0, max_chunks: int = 0, only_new: bool = False) -> None:
+def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_chain: int = 0, max_chunks: int = 0, only_new: bool = False, ignore_checkpoints: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
     env_path = Path(r"c:\Users\User\Desktop\Africa Chain Index\pipeline\.env")
     if env_path.exists():
@@ -446,7 +458,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                     continue
                 if not txs:
                     continue
-                st = _decode_asset_transfer_stats(txs)
+                st = _decode_asset_transfer_stats(txs, int(item.get("decimals") or 18))
                 if st["transfers"] == 0:
                     continue
                 rk = f"{cur_month}|{ch}|{tok}"
@@ -563,7 +575,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                 log.info("Reached max_chunks=%d — stopping cleanly for next scheduled run", max_chunks)
                 return
             bf_key = f"{ch}|{ym}"
-            if not only_new and done_bf.get(bf_key):
+            if not only_new and not ignore_checkpoints and done_bf.get(bf_key):
                 continue
             t0, t1 = _month_bounds(ym)
             try:
@@ -589,7 +601,7 @@ def run(mode: str, months: int, chains_filter: list[str] | None, max_tokens_per_
                     continue
                 if not txs:
                     continue
-                st = _decode_asset_transfer_stats(txs)
+                st = _decode_asset_transfer_stats(txs, int(item.get("decimals") or 18))
                 if st["transfers"] == 0:
                     continue
                 hits += 1
@@ -624,9 +636,10 @@ def main() -> None:
     p.add_argument("--max-tokens-per-chain", type=int, default=0)
     p.add_argument("--max-chunks", type=int, default=0)
     p.add_argument("--only-new", action="store_true")
+    p.add_argument("--ignore-checkpoints", action="store_true")
     args = p.parse_args()
     cf = [x.strip() for x in args.chains.split(",") if x.strip()] if args.chains else None
-    run(args.mode, args.months, cf, args.max_tokens_per_chain, args.max_chunks, args.only_new)
+    run(args.mode, args.months, cf, args.max_tokens_per_chain, args.max_chunks, args.only_new, args.ignore_checkpoints)
 
 
 if __name__ == "__main__":
