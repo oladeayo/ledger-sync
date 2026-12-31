@@ -164,13 +164,14 @@ def _solana_top_holders(mint: str, circ_supply: float | None, api_key: str) -> t
     if not vals:
         return [], None
     holders: list[dict] = []
+    denom = circ_supply if (circ_supply and circ_supply > 0) else sum(float(i.get("uiAmountString") or i.get("uiAmount") or 0.0) for i in vals)
     for item in vals[:20]:
         amt = float(item.get("uiAmountString") or item.get("uiAmount") or 0.0)
         if amt <= 0:
             continue
-        pct = round((amt / circ_supply) * 100.0, 2) if (circ_supply and circ_supply > 0) else None
+        pct = round((amt / denom) * 100.0, 2) if denom > 0 else 0.0
         holders.append({"address": item.get("address", ""), "balance_local": round(amt, 2), "share_pct": pct})
-    top5_pct = round(sum(h["share_pct"] or 0.0 for h in holders[:5]), 2) if (circ_supply and circ_supply > 0 and holders) else None
+    top5_pct = round(min(100.0, sum(h["share_pct"] or 0.0 for h in holders[:5])), 2) if holders else None
     return holders, top5_pct
 
 

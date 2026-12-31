@@ -1051,7 +1051,7 @@ def _analyze_product(
         "note": (
             "1x settled swap volume derived from official fee inflows; zero outbound refund leg."
             if tx_out_total == 0
-            else "Pure-onchain estimate subtracting same-wallet, same-token round-trips (refunds / self-fills) returned from monitored contracts."
+            else "Heuristic estimate subtracting same-wallet, same-token round-trips returned from monitored contracts (not full contract-event refund decoding)."
         ),
     }
 
