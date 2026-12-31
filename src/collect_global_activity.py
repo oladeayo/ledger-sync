@@ -74,7 +74,7 @@ def _rpc_url(chain: str, api_key: str) -> str | None:
     return f"https://{sub}.g.alchemy.com/v2/{api_key}"
 
 
-def _rpc(url: str, method: str, params: list, retries: int = 3):
+def _rpc(url: str, method: str, params: list, retries: int = 6):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
     last_err = None
     for attempt in range(retries):
@@ -83,11 +83,18 @@ def _rpc(url: str, method: str, params: list, retries: int = 3):
             with urllib.request.urlopen(req, timeout=30) as r:
                 resp = json.loads(r.read().decode("utf-8"))
             if "error" in resp:
-                raise RuntimeError(str(resp["error"]))
+                err_msg = str(resp["error"])
+                if any(k in err_msg.lower() for k in ("429", "too many", "rate limit", "compute units")):
+                    time.sleep(min(32, 2 ** (attempt + 1)))
+                raise RuntimeError(err_msg)
             return resp.get("result")
         except Exception as e:
             last_err = e
-            time.sleep(0.5 * (attempt + 1))
+            msg = str(e).lower()
+            if "429" in msg or "too many" in msg or "rate limit" in msg:
+                time.sleep(min(32, 2 ** (attempt + 1)))
+            else:
+                time.sleep(0.5 * (attempt + 1))
     raise last_err if last_err else RuntimeError("RPC failed")
 
 
@@ -149,6 +156,7 @@ def _fetch_contract_transfers(
         page_key = res.get("pageKey")
         if not page_key or not batch:
             break
+        time.sleep(0.15)
     return out
 
 
