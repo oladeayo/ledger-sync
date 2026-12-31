@@ -23,7 +23,12 @@ def check_python_syntax() -> None:
 
 
 def check_configs() -> None:
-    projects = json.loads((ROOT / "config" / "projects.json").read_text(encoding="utf-8"))
+    projects_path = ROOT / "config" / "projects.json"
+    if not projects_path.exists():
+        print("[SKIP] config/ not present in checkout (gitignored; lives in R2)")
+        return
+
+    projects = json.loads(projects_path.read_text(encoding="utf-8"))
     assert isinstance(projects, dict) and projects, "projects.json must be a non-empty object"
     required_project_keys = {"project_id", "name", "category", "visibility", "kind"}
     for key, cfg in projects.items():
