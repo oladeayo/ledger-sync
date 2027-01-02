@@ -111,7 +111,7 @@ def run(days: int = 365, chains: list[str] | None = None) -> None:
     bucket = get_bucket(env)
 
     cfg = _r2_get_json(s3, bucket, CONFIG_KEY, [])
-    fx = _load_fx(s3, bucket)
+    fx = _load_fx()
     rows_map = _r2_get_json(s3, bucket, RAW_ROWS_KEY, {})
 
     target_chains = set(chains) if chains else set(NON_ALCHEMY_RPCS.keys())
