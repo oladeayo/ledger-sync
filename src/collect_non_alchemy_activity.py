@@ -106,9 +106,9 @@ def _fetch_logs(url: str, addr: str, start_b: int, end_b: int, step: int = 50000
 
 def run(days: int = 365, chains: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
-    load_env()
-    s3 = make_s3()
-    bucket = get_bucket()
+    env = load_env()
+    s3 = make_s3(env)
+    bucket = get_bucket(env)
 
     cfg = _r2_get_json(s3, bucket, CONFIG_KEY, [])
     fx = _load_fx(s3, bucket)
