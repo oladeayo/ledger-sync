@@ -61,7 +61,10 @@ jobs:
         run: python -m src.collect_global_activity --mode daily
       - name: Run non-Alchemy EVM activity (tempo, ink, kaia)
         if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'non_alchemy'
-        run: python -m src.collect_non_alchemy_activity --days "${{ github.event.inputs.mode == 'non_alchemy' && '365' || '7' }}"
+        run: |
+          python -m src.collect_non_alchemy_activity \
+            --days "${{ github.event.inputs.mode == 'non_alchemy' && (github.event.inputs.months || '30') || '7' }}" \
+            --chains "${{ github.event.inputs.mode == 'non_alchemy' && github.event.inputs.chains || '' }}"
       - name: Run auto-resuming 24-month backfill chunk
         if: github.event.inputs.mode == 'backfill'
         run: |

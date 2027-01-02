@@ -186,9 +186,10 @@ def run(days: int = 365, chains: list[str] | None = None) -> None:
                 updated += 1
             log.info("  [%s %s] %d logs -> %d months", ch, tok, len(logs), len(by_m))
 
-    if updated > 0:
-        payload = _rebuild_and_publish(s3, bucket, rows_map)
-        log.info("Published +%d rows | global_vol=$%.2f", updated, payload["totals"]["total_transfer_vol_usd"])
+        if updated > 0:
+            payload = _rebuild_and_publish(s3, bucket, rows_map)
+            log.info("[%s] SAVED +%d rows | global_vol=$%.2f", ch, updated, payload["totals"]["total_transfer_vol_usd"])
+            updated = 0
 
 
 def main() -> None:
