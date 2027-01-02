@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: daily, backfill, backfill_new, or uncap (re-fetch 40K-capped rows up to 500K txs)"
+        description: "Run mode: daily, backfill, backfill_new, non_alchemy, or uncap"
         required: false
         default: "uncap"
       months:
@@ -59,6 +59,9 @@ jobs:
       - name: Run daily incremental sync
         if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'daily'
         run: python -m src.collect_global_activity --mode daily
+      - name: Run non-Alchemy EVM activity (tempo, ink, kaia)
+        if: github.event.schedule == '0 5 * * *' || github.event.inputs.mode == 'non_alchemy'
+        run: python -m src.collect_non_alchemy_activity --days "${{ github.event.inputs.mode == 'non_alchemy' && '365' || '7' }}"
       - name: Run auto-resuming 24-month backfill chunk
         if: github.event.inputs.mode == 'backfill'
         run: |
